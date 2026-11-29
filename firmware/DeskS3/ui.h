@@ -3,6 +3,7 @@
 // the touch code reads the same numbers, so buttons and their touch areas stay together.
 #pragma once
 #include "canvas.h"
+#include "fish.h"
 #include "mapdata.h"
 #include <stdio.h>
 #include <string.h>
@@ -28,30 +29,56 @@ static const uint16_t C_APPLE_YELLOW = rgb(255, 214, 10);
 static const uint16_t C_TOGGLE_OFF = rgb(57, 57, 61);
 static const uint16_t C_PANEL = rgb(30, 30, 32);
 
-// ---------------- Now Playing layout ----------------
+// terminal mode colours (must match the PC app)
+static const uint16_t TERM_BG = rgb(3, 17, 10);
+static const uint16_t TERM_FG = rgb(93, 255, 150);
+
+// ---------------- Now Playing layout (the "Halo" design) ----------------
 #define TOP_H 34
-#define ART_X 18
-#define ART_Y 42
-#define ART_S 196         // must match the PC app's "s3" profile
-#define TX 236
-#define TW 226            // must match the PC app's "s3" profile
-#define TW_SCROLL 640     // widest scrolling text line from the PC
-#define T1_Y 44
-#define T2_Y 78
-#define AR_Y 118
-#define AL_Y 150
-#define HEART_CX (TX + 16)
-#define ADD_CX (TX + 64)
-#define ICON_CY 210
-#define BAR_X 18
-#define BAR_Y 254
-#define BAR_W 444
-#define BAR_H 5
-#define CTRL_CY 293
-#define PREV_CX 168
-#define PLAY_CX 240
-#define NEXT_CX 312
-#define PLAY_R 24
+#define COVER_CX 122      // round album cover, with the visualizer ring around it
+#define COVER_CY 164
+#define COVER_R 70
+#define ART_S 140         // must match the PC app's "s3" profile
+#define ART_X (COVER_CX - COVER_R)
+#define ART_Y (COVER_CY - COVER_R)
+#define RING_R0 78
+#define RING_LEN 34
+#define RING_N 72
+#define VIZ_BANDS 36      // levels from the PC; mirrored left/right to make 72 bars
+#define THUMB_CX 40       // where the cover shrinks to when lyrics are showing
+#define THUMB_CY 54
+#define THUMB_R 22
+#define TX 262            // right-hand column
+#define TW 200            // must match the PC app's "s3" profile
+#define TW_SCROLL 600     // widest scrolling text line from the PC
+#define T1_Y 46
+#define T2_Y 76
+#define AR_Y 108
+#define AL_Y 134
+#define ICON_CY 170
+#define HEART_CX 280
+#define ADD_CX 328
+#define LYRB_CX 376       // lyrics button
+#define BAR_X 262
+#define BAR_Y 200
+#define BAR_W 196
+#define BAR_H 4
+#define SHREP_Y 222       // shuffle / repeat
+#define SHUF_CX 332
+#define REP_CX 388
+#define CTRL_CY 262
+#define PREV_CX 300
+#define PLAY_CX 360
+#define NEXT_CX 420
+#define PLAY_R 25
+#define UPNEXT_Y 294
+#define VOL_X 452         // drag up/down right of here = PC volume
+#define LYR_X 18          // lyrics column
+#define LYR_Y 84
+#define LYR_W 228
+#define LYR_H 222
+#define LYR_ANCHOR 84     // the current line sits this far below LYR_Y
+#define LYR_MAX 160       // most lyric lines kept
 
 // ---------------- Map page layout ----------------
 #define WX_W 218          // weather panel
@@ -161,7 +188,78 @@ struct UiState {
   // toast
   char toast[48] = "";
   bool toastOn = false;
+
+  // ---- Halo Now Playing ----
+  float ring[VIZ_BANDS];         // smoothed visualizer levels 0..1
+  bool vizLive = false;          // levels are arriving from the PC
+  float vizT = 0;                // seconds of animation time (breathing / scope wobble)
+  int ringColor = 0;             // 0 = auto (album), 1.. = fixed colours
+  float coverAngle = 0;          // degrees (turned while scrubbing, springs back)
+  bool coverScrub = false;
+  int coverScrubMs = 0;
+  float pausedLook = 0;          // 0 normal .. 1 settled (paused a while)
+  // song change slide
+  uint16_t *artOld = nullptr;
+  bool artOldValid = false;
+  float slide = 1;               // 0..1 progress (1 = done)
+  int slideDir = -1;             // -1: old cover leaves to the left
+  // heart pop (double-tap)
+  float heartPop = 1;            // 0..1 (1 = done)
+  // lyrics
+  bool lyrOn = false;
+  float lyrP = 0;                // 0 visualizer .. 1 lyrics
+  int lyrCount = 0;
+  uint32_t lyrT[LYR_MAX];        // ms
+  uint16_t lyrH[LYR_MAX], lyrW = LYR_W;
+  uint32_t lyrOff[LYR_MAX];      // byte offset of each line's 4-bit picture
+  int lyrY[LYR_MAX];             // content y of each line
+  const uint8_t *lyrData = nullptr;
+  bool lyrAvail = false;         // the PC has lyrics for this song
+  float lyrScroll = 0;           // content y at the anchor
+  bool lyrDrag = false;
+  int lyrCur = -1;
+  // shuffle / repeat / volume / up next
+  int shuf = -1, rep = -1;       // -1 unknown
+  int vol = -1;
+  float volShow = 0;             // volume bar fade 0..1
+  bool upNextOn = true;
+  char upNext[72] = "";
+  // Funkytown fish
+  float fishP = 0;               // 0 gone .. 1 fully in
+  int fishSide = 0;              // 0 top, 1 left, 2 right
+  bool fishOn = false;
+  // terminal mode
+  bool term = false;
+  float termPower = 1;           // power-on effect progress (1 = done)
+  // screen dimming
+  bool dimOn = true, nightOn = false;
+  int dimMin = 10;               // minutes
+  int nightStart = 23 * 60, nightEnd = 7 * 60;   // minutes after midnight
+  // startup splash
+  float splash = -1;             // -1 off, else 0..1
 };
+
+static const char *RING_NAMES[] = {"Auto", "White", "Green", "Amber", "Teal", "Purple", "Pink", "Red", "Blue"};
+#define RING_COLORS 9
+static uint16_t ringColorOf(const UiState &s) {
+  switch (s.ringColor) {
+    case 1: return C_WHITE;
+    case 2: return rgb(30, 215, 96);
+    case 3: return rgb(242, 179, 107);
+    case 4: return rgb(127, 209, 199);
+    case 5: return rgb(183, 156, 255);
+    case 6: return rgb(255, 128, 190);
+    case 7: return rgb(255, 110, 110);
+    case 8: return rgb(110, 160, 255);
+  }
+  // auto: the album's colour, made bright
+  float r = ((s.bg >> 11) & 31) / 31.0f, g = ((s.bg >> 5) & 63) / 63.0f, b = (s.bg & 31) / 31.0f;
+  float m = fmaxf(r, fmaxf(g, b));
+  if (m < 0.02f) return C_WHITE;
+  r /= m; g /= m; b /= m;
+  r = 0.35f + 0.65f * r; g = 0.35f + 0.65f * g; b = 0.35f + 0.65f * b;   // a bit pastel
+  return rgb((uint8_t)(r * 255), (uint8_t)(g * 255), (uint8_t)(b * 255));
+}
 
 static inline bool updateAvailable(const UiState &s) {
   return s.fwLatest > s.fw && s.fwReady;
@@ -269,9 +367,155 @@ static void drawTextImg(Canvas &c, int x, int y, const TextImg &t) {
   }
 }
 
+static inline float clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+static inline float easeIO(float p) { p = clamp01(p); return p < 0.5f ? 4 * p * p * p : 1 - powf(-2 * p + 2, 3) / 2; }
+static inline float easeOut(float p) { p = clamp01(p); return 1 - (1 - p) * (1 - p) * (1 - p); }
+
+// Round album cover: the art turned by angleDeg and scaled to radius r; alpha fades it into bg,
+// dark (0..255) dims it.
+static void drawCover(Canvas &c, const uint16_t *art, bool valid, float cx, float cy, float r,
+                      float angleDeg, uint8_t alpha, uint8_t dark, uint16_t bg) {
+  if (r < 1 || alpha == 0) return;
+  int x0 = (int)floorf(cx - r - 1), y0 = (int)floorf(cy - r - 1), x1 = (int)ceilf(cx + r + 1), y1 = (int)ceilf(cy + r + 1);
+  if (!c.clip(x0, y0, x1, y1)) return;
+  float a = -angleDeg * (float)M_PI / 180, ca = cosf(a), sa = sinf(a);
+  float k = (ART_S / 2.0f) / r;
+  uint16_t ph = mix565(bg, C_WHITE, 40);
+  float r1 = (r + 1) * (r + 1);
+  for (int y = y0; y < y1; y++) {
+    float dy = y + 0.5f - cy;
+    for (int x = x0; x < x1; x++) {
+      float dx = x + 0.5f - cx;
+      float d2 = dx * dx + dy * dy;
+      if (d2 > r1) continue;
+      float cov = r + 0.5f - sqrtf(d2);
+      if (cov <= 0) continue;
+      uint16_t col = ph;
+      if (valid && art) {
+        int u = (int)((dx * ca - dy * sa) * k + ART_S / 2.0f), v = (int)((dx * sa + dy * ca) * k + ART_S / 2.0f);
+        if (u < 0) u = 0; else if (u >= ART_S) u = ART_S - 1;
+        if (v < 0) v = 0; else if (v >= ART_S) v = ART_S - 1;
+        col = art[v * ART_S + u];
+      }
+      if (dark) col = mix565(col, C_BLACK, dark);
+      c.blendPx(x, y, col, cov >= 1 ? alpha : (uint8_t)(cov * alpha));
+    }
+  }
+  if (!valid && alpha > 200 && r > 30) {   // music note on the empty cover
+    uint16_t nc = mix565(bg, C_WHITE, 110);
+    float s = r / 70.0f;
+    c.fillCircle(cx - 12 * s, cy + 18 * s, 10 * s, nc);
+    c.fillRect((int)(cx - 4 * s), (int)(cy - 26 * s), (int)(5 * s + 1), (int)(44 * s), nc);
+    c.line(cx - 2 * s, cy - 24 * s, cx + 18 * s, cy - 14 * s, 5 * s, nc);
+  }
+}
+
+// level of bar k (0 = bass at the bottom .. VIZ_BANDS-1 = treble at the top)
+static float ringLevel(const UiState &s, int k) {
+  if (s.vizLive && s.playing) return fmaxf(0.06f, s.ring[k]);
+  return 0.07f + 0.05f * (0.5f + 0.5f * sinf(s.vizT * 1.1f + k * 0.2f));   // calm breathing
+}
+
+static void drawRing(Canvas &c, const UiState &s, float fade, float alpha, float dip, uint16_t bg) {
+  if (alpha <= 0.01f || fade >= 0.99f) return;
+  uint16_t col = ringColorOf(s);
+  for (int i = 0; i < RING_N; i++) {
+    int k = i < RING_N / 2 ? i : RING_N - 1 - i;
+    float v = ringLevel(s, k * VIZ_BANDS / (RING_N / 2));
+    float ang = (float)M_PI / 2 + (float)i / RING_N * 2 * (float)M_PI;
+    float ca = cosf(ang), sa = sinf(ang);
+    float r1 = RING_R0 + 2 + v * RING_LEN * (1 - fade) * dip;
+    float op = (0.35f + 0.65f * v) * (1 - fade) * alpha;
+    c.line(COVER_CX + ca * RING_R0, COVER_CY + sa * RING_R0, COVER_CX + ca * r1, COVER_CY + sa * r1, 3,
+           mix565(bg, col, (uint8_t)(op * 255)));
+  }
+}
+
+// terminal mode: one glowing oscilloscope line around the cover
+static void drawScope(Canvas &c, const UiState &s, float fade, float alpha, float dip, uint16_t bg) {
+  if (alpha <= 0.01f || fade >= 0.99f) return;
+  const int n = 120;
+  float px = 0, py = 0, fx = 0, fy = 0;
+  uint16_t glowC = mix565(bg, C_WHITE, (uint8_t)(70 * alpha)), lineC = mix565(bg, C_WHITE, (uint8_t)(255 * alpha));
+  c.ring(COVER_CX, COVER_CY, RING_R0, 1, mix565(bg, C_WHITE, (uint8_t)(50 * alpha)));
+  for (int pass = 0; pass < 2; pass++) {
+    for (int i = 0; i <= n; i++) {
+      int j = i % n;
+      int k = j < n / 2 ? j : n - 1 - j;
+      float lv = ringLevel(s, k * VIZ_BANDS / (n / 2));
+      float a = (float)M_PI / 2 + (float)j / n * 2 * (float)M_PI;
+      float wob = sinf(j * 0.9f + s.vizT * 9) * 0.5f + sinf(j * 2.3f - s.vizT * 13) * 0.35f;
+      float r = RING_R0 + 8 + lv * wob * 30 * (1 - fade) * dip;
+      float x = COVER_CX + cosf(a) * r, y = COVER_CY + sinf(a) * r;
+      if (i == 0) { fx = x; fy = y; }
+      else c.line(px, py, x, y, pass ? 2.0f : 5.0f, pass ? lineC : glowC);
+      px = x; py = y;
+    }
+  }
+  (void)fx; (void)fy;
+}
+
+static void drawHeartScaled(Canvas &c, float cx, float cy, float k, uint16_t col) {
+  c.fillCircle(cx - 6.7f * k, cy - 4 * k, 7.5f * k, col);
+  c.fillCircle(cx + 6.7f * k, cy - 4 * k, 7.5f * k, col);
+  c.fillTri(cx - 13.9f * k, cy - 1.6f * k, cx + 13.9f * k, cy - 1.6f * k, cx, cy + 12.7f * k, col);
+}
+
+static void drawLyricsIcon(Canvas &c, float cx, float cy, uint16_t col, uint16_t bg) {
+  c.fillRoundRect((int)cx - 11, (int)cy - 9, 22, 16, 4, col);
+  c.fillRoundRect((int)cx - 9, (int)cy - 7, 18, 12, 3, bg);
+  c.fillTri(cx - 7, cy + 5, cx - 1, cy + 5, cx - 7, cy + 11, col);
+  c.line(cx - 6, cy - 3, cx + 6, cy - 3, 1.8f, col);
+  c.line(cx - 6, cy + 1, cx + 2, cy + 1, 1.8f, col);
+}
+
+static void drawShuffleIcon(Canvas &c, float cx, float cy, uint16_t col) {
+  c.line(cx - 10, cy - 6, cx + 6, cy + 6, 2, col);
+  c.line(cx - 10, cy + 6, cx + 6, cy - 6, 2, col);
+  c.fillTri(cx + 5, cy - 10, cx + 11, cy - 6, cx + 5, cy - 2, col);
+  c.fillTri(cx + 5, cy + 2, cx + 11, cy + 6, cx + 5, cy + 10, col);
+}
+
+static void drawRepeatIcon(Canvas &c, float cx, float cy, uint16_t col, uint16_t bg, bool one) {
+  c.fillRoundRect((int)cx - 11, (int)cy - 7, 22, 14, 5, col);
+  c.fillRoundRect((int)cx - 9, (int)cy - 5, 18, 10, 3, bg);
+  c.fillRect((int)cx - 2, (int)cy + 4, 6, 4, bg);
+  c.fillTri(cx + 1, cy + 2, cx + 1, cy + 10, cx - 4, cy + 6, col);
+  if (one) { c.fillCircle(cx + 11, cy - 8, 5, col); c.fillRect((int)cx + 10, (int)cy - 11, 2, 6, bg); }
+}
+
+static void drawLyrics(Canvas &c, const UiState &s, float opacity) {
+  if (opacity <= 0.01f || !s.lyrData || s.lyrCount <= 0) return;
+  const int cy0 = LYR_Y, cy1 = LYR_Y + LYR_H;
+  const float fadeH = LYR_H * 0.22f;
+  int cur = s.lyrCur < 0 ? 0 : s.lyrCur;
+  for (int i = 0; i < s.lyrCount; i++) {
+    int top = LYR_Y + LYR_ANCHOR + s.lyrY[i] - (int)s.lyrScroll;
+    int h = s.lyrH[i];
+    if (top + h <= cy0 || top >= cy1) continue;
+    int dist = abs(i - cur);
+    float la = (i == s.lyrCur) ? 1.0f : fmaxf(0.18f, 0.55f - dist * 0.1f);
+    const uint8_t *px = s.lyrData + s.lyrOff[i];
+    int x0 = LYR_X, y0 = top > cy0 ? top : cy0, x1 = LYR_X + s.lyrW, y1 = top + h < cy1 ? top + h : cy1;
+    if (!c.clip(x0, y0, x1, y1)) continue;
+    for (int yy = y0; yy < y1; yy++) {
+      float edge = fminf((yy - cy0) / fadeH, (cy1 - yy) / fadeH);
+      float m = la * opacity * clamp01(edge);
+      if (m <= 0.01f) continue;
+      int rowBase = (yy - top) * s.lyrW;
+      for (int xx = x0; xx < x1; xx++) {
+        int idx = rowBase + (xx - LYR_X);
+        uint8_t b = px[idx >> 1];
+        uint8_t nib = (idx & 1) ? (b & 0x0F) : (b >> 4);
+        if (nib) c.blendPx(xx, yy, C_WHITE, (uint8_t)(nib * 17 * m));
+      }
+    }
+  }
+}
+
 static void renderNowPlaying(Canvas &c, const UiState &s) {
-  uint16_t bg = s.bg;
-  c.fillRect(0, 0, SCR_W, SCR_H, bg);
+  uint16_t bg = s.term ? TERM_BG : s.bg;
+  c.fillRect(c.ox, c.oy, c.w, c.h, bg);
   drawTopStrip(c, s, bg, false);
 
   if (!s.active) {
@@ -281,63 +525,128 @@ static void renderNowPlaying(Canvas &c, const UiState &s) {
     return;
   }
 
-  // album art
-  if (s.artValid && s.art) c.blit(ART_X, ART_Y, s.art, ART_S, ART_S);
-  else {
-    c.fillRoundRect(ART_X, ART_Y, ART_S, ART_S, 8, mix565(bg, C_WHITE, 30));
-    // music note
-    c.fillCircle(ART_X + 84, ART_Y + 129, 15, mix565(bg, C_WHITE, 90));
-    c.fillRect(ART_X + 95, ART_Y + 62, 6, 67, mix565(bg, C_WHITE, 90));
-    c.line(ART_X + 98, ART_Y + 64, ART_X + 123, ART_Y + 78, 6, mix565(bg, C_WHITE, 90));
+  // ---- left side: ring + cover, lyrics, fish ----
+  float e = easeIO(s.lyrP);
+  float ringFade = clamp01(e / 0.6f);
+  float coverE = clamp01((e - 0.15f) / 0.7f);
+  float cr = COVER_R + (THUMB_R - COVER_R) * coverE;
+  float ccx = COVER_CX + (THUMB_CX - COVER_CX) * coverE;
+  float ccy = COVER_CY + (THUMB_CY - COVER_CY) * coverE;
+  float fe = easeIO(s.fishP), fadeAll = 1 - fe;
+  float sk = easeIO(s.slide);
+  float dip = s.slide < 1 ? 0.35f + 0.65f * fabsf(2 * sk - 1) : 1;
+  uint8_t dark = (uint8_t)(s.pausedLook * 90);
+
+  if (s.term) drawScope(c, s, ringFade, fadeAll, dip, bg);
+  else drawRing(c, s, ringFade, fadeAll, dip, bg);
+  drawLyrics(c, s, clamp01((e - 0.45f) / 0.55f) * fadeAll);
+  if (s.slide < 1 && s.artOld) {
+    float off = s.slideDir * 150 * sk;
+    drawCover(c, s.artOld, s.artOldValid, ccx + off, ccy, cr, 0, (uint8_t)((1 - sk) * 255 * fadeAll), dark, bg);
+    drawCover(c, s.art, s.artValid, ccx - s.slideDir * 150 * (1 - sk), ccy, cr, s.coverAngle, (uint8_t)(sk * 255 * fadeAll), dark, bg);
+  } else {
+    drawCover(c, s.art, s.artValid, ccx, ccy, cr, s.coverAngle, (uint8_t)(255 * fadeAll), dark, bg);
+  }
+  if (s.heartPop < 1) {
+    float p = s.heartPop;
+    float k = (0.8f + 1.6f * easeOut(p / 0.4f)) * (p > 0.7f ? 1 - (p - 0.7f) / 0.3f : 1);
+    if (k > 0.05f) drawHeartScaled(c, ccx, ccy, k * 1.6f, C_SPOTIFY_GREEN);
+  }
+  if (s.fishP > 0.001f) {
+    float off = 1 - fe;
+    float fx = COVER_CX + (s.fishSide == 1 ? -260 * off : s.fishSide == 2 ? 380 * off : 0);
+    float fy = COVER_CY + (s.fishSide == 0 ? -230 * off : 0) + sinf(s.vizT * 8.4f) * 5 * fe;
+    fish::draw(c, fx, fy);
+  }
+  if (s.coverScrub) {
+    char t[12];
+    fmtTime(t, s.coverScrubMs);
+    int w = c.textWidth(t, F_TITLE) + 20;
+    c.fillRoundRect(COVER_CX - w / 2, 40, w, 34, 17, C_BLACK, 150);
+    c.textCentered(COVER_CX, 43, t, F_TITLE, C_WHITE);
   }
 
-  // title / artist / album (pictures rendered by the PC)
+  // ---- right side: title / artist / album (pictures rendered by the PC) ----
   drawTextImg(c, TX, T1_Y, s.t1);
   drawTextImg(c, TX, T2_Y, s.t2);
-  int arY = s.t2.w > 0 ? AR_Y : T2_Y + 4;
-  int alY = s.t2.w > 0 ? AL_Y : T2_Y + 36;
-  drawTextImg(c, TX, arY, s.ar);
-  drawTextImg(c, TX, alY, s.al);
+  bool two = s.t2.w > 0;
+  drawTextImg(c, TX, two ? AR_Y : T2_Y + 2, s.ar);
+  drawTextImg(c, TX, two ? AL_Y : T2_Y + 30, s.al);
 
-  // heart + add to playlist
+  // heart, add to playlist, lyrics
   uint16_t iconCol = s.spotify ? C_GREY_TEXT : mix565(bg, C_WHITE, 70);
   if (s.liked == 1) drawHeart(c, HEART_CX, ICON_CY, C_SPOTIFY_GREEN, bg, true);
   else drawHeart(c, HEART_CX, ICON_CY, s.pressed == 3 ? C_WHITE : iconCol, bg, false);
   drawAddIcon(c, ADD_CX, ICON_CY, s.pressed == 4 ? C_WHITE : iconCol);
+  if (s.lyrOn) {
+    uint16_t acc = s.term ? C_WHITE : ringColorOf(s);
+    c.fillCircle(LYRB_CX, ICON_CY, 19, acc);
+    drawLyricsIcon(c, LYRB_CX, ICON_CY, bg, acc);
+  } else {
+    drawLyricsIcon(c, LYRB_CX, ICON_CY, s.lyrAvail ? C_GREY_TEXT : mix565(bg, C_WHITE, 60), bg);
+  }
 
   // progress bar
-  int pos = s.scrubbing ? s.scrubMs : s.posMs;
+  int pos = s.scrubbing ? s.scrubMs : (s.coverScrub ? s.coverScrubMs : s.posMs);
+  bool scrubbingAny = s.scrubbing || s.coverScrub || s.lyrDrag;
   float frac = s.durMs > 0 ? (float)pos / s.durMs : 0;
-  if (frac < 0) frac = 0;
-  if (frac > 1) frac = 1;
+  frac = clamp01(frac);
   int fillW = (int)(BAR_W * frac + 0.5f);
-  c.fillRoundRect(BAR_X, BAR_Y, BAR_W, BAR_H, 2.5f, mix565(bg, C_WHITE, 77));
-  if (fillW > 0) c.fillRoundRect(BAR_X, BAR_Y, fillW < BAR_H ? BAR_H : fillW, BAR_H, 2.5f, s.scrubbing ? C_SPOTIFY_GREEN : C_WHITE);
-  if (s.scrubbing) c.fillCircle(BAR_X + fillW, BAR_Y + BAR_H / 2.0f, 8.5f, C_WHITE);
+  c.fillRoundRect(BAR_X, BAR_Y, BAR_W, BAR_H, 2, mix565(bg, C_WHITE, 70));
+  if (fillW > 0) c.fillRoundRect(BAR_X, BAR_Y, fillW < BAR_H ? BAR_H : fillW, BAR_H, 2, scrubbingAny ? C_SPOTIFY_GREEN : C_WHITE);
+  if (s.scrubbing) c.fillCircle(BAR_X + fillW, BAR_Y + BAR_H / 2.0f, 8, C_WHITE);
   char a[12], b[12];
   fmtTime(a, pos);
   if (s.durMs > 0) fmtTime(b, s.durMs); else strcpy(b, "--:--");
-  c.text(BAR_X, BAR_Y + 11, a, F_SMALL, C_GREY_TEXT);
-  c.textRight(BAR_X + BAR_W, BAR_Y + 11, b, F_SMALL, C_GREY_TEXT);
+  c.text(BAR_X, BAR_Y + 10, a, F_SMALL, C_GREY_TEXT);
+  c.textRight(BAR_X + BAR_W, BAR_Y + 10, b, F_SMALL, C_GREY_TEXT);
+  // shuffle / repeat
+  uint16_t onC = s.term ? C_WHITE : C_SPOTIFY_GREEN, offC = mix565(bg, C_WHITE, 120), unkC = mix565(bg, C_WHITE, 60);
+  drawShuffleIcon(c, SHUF_CX, SHREP_Y, s.shuf == 1 ? onC : s.shuf == 0 ? offC : unkC);
+  drawRepeatIcon(c, REP_CX, SHREP_Y, s.rep > 0 ? onC : s.rep == 0 ? offC : unkC, bg, s.rep == 1);
 
   // controls
   uint16_t pc = s.pressed == 0 ? C_GREY_TEXT : C_WHITE;
-  c.fillRect(PREV_CX - 13, CTRL_CY - 12, 4, 24, pc);
-  c.fillTri(PREV_CX + 12, CTRL_CY - 12, PREV_CX + 12, CTRL_CY + 12, PREV_CX - 8, CTRL_CY, pc);
+  c.fillRect(PREV_CX - 13, CTRL_CY - 11, 4, 22, pc);
+  c.fillTri(PREV_CX + 11, CTRL_CY - 11, PREV_CX + 11, CTRL_CY + 11, PREV_CX - 8, CTRL_CY, pc);
   uint16_t nc = s.pressed == 2 ? C_GREY_TEXT : C_WHITE;
-  c.fillTri(NEXT_CX - 12, CTRL_CY - 12, NEXT_CX - 12, CTRL_CY + 12, NEXT_CX + 8, CTRL_CY, nc);
-  c.fillRect(NEXT_CX + 9, CTRL_CY - 12, 4, 24, nc);
+  c.fillTri(NEXT_CX - 11, CTRL_CY - 11, NEXT_CX - 11, CTRL_CY + 11, NEXT_CX + 8, CTRL_CY, nc);
+  c.fillRect(NEXT_CX + 9, CTRL_CY - 11, 4, 22, nc);
   float r = s.pressed == 1 ? PLAY_R - 2 : PLAY_R;
-  c.fillCircle(PLAY_CX, CTRL_CY, r, s.pressed == 1 ? C_GREY_TEXT : C_WHITE);
-  if (s.playing) {
-    c.fillRoundRect(PLAY_CX - 8, CTRL_CY - 9, 5, 18, 1.5f, C_BLACK);
-    c.fillRoundRect(PLAY_CX + 3, CTRL_CY - 9, 5, 18, 1.5f, C_BLACK);
+  uint16_t ink;
+  if (s.term) {   // outlined box
+    c.fillRoundRect((int)(PLAY_CX - r), (int)(CTRL_CY - r), (int)(2 * r), (int)(2 * r), 6, C_WHITE);
+    c.fillRoundRect((int)(PLAY_CX - r + 2), (int)(CTRL_CY - r + 2), (int)(2 * r - 4), (int)(2 * r - 4), 5, bg);
+    ink = C_WHITE;
   } else {
-    c.fillTri(PLAY_CX - 6, CTRL_CY - 10, PLAY_CX - 6, CTRL_CY + 10, PLAY_CX + 10, CTRL_CY, C_BLACK);
+    c.fillCircle(PLAY_CX, CTRL_CY, r, s.pressed == 1 ? C_GREY_TEXT : C_WHITE);
+    ink = C_BLACK;
+  }
+  if (s.playing) {
+    c.fillRoundRect(PLAY_CX - 8, CTRL_CY - 9, 5, 18, 1.5f, ink);
+    c.fillRoundRect(PLAY_CX + 3, CTRL_CY - 9, 5, 18, 1.5f, ink);
+  } else {
+    c.fillTri(PLAY_CX - 6, CTRL_CY - 10, PLAY_CX - 6, CTRL_CY + 10, PLAY_CX + 10, CTRL_CY, ink);
+  }
+  // up next
+  if (s.upNextOn && s.upNext[0]) {
+    char line[90];
+    snprintf(line, sizeof(line), "Next: %s", s.upNext);
+    c.textFit(TX, UPNEXT_Y, line, F_SMALL, C_DIM_TEXT, BAR_W);
+  }
+  // volume bar while dragging the right edge
+  if (s.volShow > 0.01f && s.vol >= 0) {
+    uint8_t al = (uint8_t)(s.volShow * 255);
+    int x = 464, y0 = 96, h = 196;
+    c.fillRoundRect(x, y0, 8, h, 4, mix565(bg, C_WHITE, (uint8_t)(al * 0.3f)));
+    int fh = h * s.vol / 100;
+    if (fh > 0) c.fillRoundRect(x, y0 + h - fh, 8, fh, 4, mix565(bg, C_WHITE, al));
+    char t[8];
+    sprintf(t, "%d", s.vol);
+    c.textCentered(x + 4, y0 - 24, t, F_SMALL, mix565(bg, C_WHITE, al));
   }
   drawToast(c, s);
 }
-
 
 static void renderPlaylists(Canvas &c, const UiState &s) {
   uint16_t bg = rgb(18, 18, 18);
@@ -612,7 +921,6 @@ static void drawMapTopStrip(Canvas &c, const UiState &s) {
   }
 }
 
-static float easeOut(float t) { return 1 - (1 - t) * (1 - t) * (1 - t); }
 
 static int wxPanelX(const UiState &s) {
   return (int)(-WX_W + (WX_W + WX_X_OPEN) * easeOut(s.wxPos));
@@ -663,18 +971,23 @@ static void renderMap(Canvas &c, const UiState &s) {
 }
 
 // ---------------- Settings (Apple style) ----------------
-enum SetRow { SR_LOCATION, SR_UNITS, SR_24H, SR_LANG, SR_INVERT, SR_ANIM, SR_FLIP,
+enum SetRow { SR_LOCATION, SR_UNITS, SR_24H, SR_LANG,
+              SR_INVERT, SR_ANIM, SR_FLIP, SR_DIM, SR_DIMMIN, SR_NIGHT, SR_NSTART, SR_NEND,
+              SR_RING, SR_UPNEXT, SR_TERM,
               SR_GLOW, SR_CHIRP, SR_FIRMWARE, SR_APP, SR_WIFI, SR_COUNT,
               SR_ABRI };   // (no light sensor on this board, so no Auto-Brightness row)
 struct SetGroup { const char *title; int first, count; };
 static const SetGroup SET_GROUPS[] = {
   {"WEATHER & TIME", SR_LOCATION, 3},
   {"GENERAL", SR_LANG, 1},
-  {"DISPLAY", SR_INVERT, 3},
+  {"DISPLAY", SR_INVERT, 8},
+  {"NOW PLAYING", SR_RING, 3},
   {"SOUND & LIGHT", SR_GLOW, 2},
   {"ABOUT", SR_FIRMWARE, 3},
 };
-#define SET_NGROUPS 5
+#define SET_NGROUPS 6
+#define STEP_MINUS_CX 300   // night start / end: [-] time [+]
+#define STEP_PLUS_CX 438
 
 // content-space y of the top of each group's card / each row
 static int setGroupHeaderY(int g) {
@@ -726,7 +1039,7 @@ static void textRightFit(Canvas &c, int rx, int y, const char *v, const AAFont &
   c.textFit(rx - w, y, v, f, col, maxW);
 }
 
-// chirp volume slider (0..100)
+// a slider row (value 0..100 of its range)
 static void drawSlider(Canvas &c, int y, int v) {
   int cy = y + SET_ROW_H / 2;
   float f = v / 100.0f;
@@ -755,6 +1068,14 @@ static void drawSetRow(Canvas &c, const UiState &s, int row, int y) {
     case SR_WIFI: label = "Wi-Fi"; break;
     case SR_GLOW: label = "Album color light"; break;
     case SR_CHIRP: label = s.chirpVol ? "Tap sound" : "Tap sound (off)"; break;
+    case SR_DIM: label = "Dim when idle"; break;
+    case SR_DIMMIN: sprintf(buf, "Dim after %d min", s.dimMin); label = buf; break;
+    case SR_NIGHT: label = "Night dimming"; break;
+    case SR_NSTART: label = "Night starts"; break;
+    case SR_NEND: label = "Night ends"; break;
+    case SR_RING: label = "Ring color"; break;
+    case SR_UPNEXT: label = "Up Next"; break;
+    case SR_TERM: label = "Terminal mode"; break;
   }
   c.text(32, ty, label, F_BODY, C_WHITE);
   switch (row) {
@@ -772,6 +1093,32 @@ static void drawSetRow(Canvas &c, const UiState &s, int row, int y) {
     case SR_ABRI: drawToggle(c, SET_TOGGLE_X, y + 6, s.autoBri); break;
     case SR_GLOW: drawToggle(c, SET_TOGGLE_X, y + 6, s.glow); break;
     case SR_CHIRP: drawSlider(c, y, s.chirpVol); break;
+    case SR_DIM: drawToggle(c, SET_TOGGLE_X, y + 6, s.dimOn); break;
+    case SR_DIMMIN: drawSlider(c, y, (s.dimMin - 1) * 100 / 59); break;
+    case SR_NIGHT: drawToggle(c, SET_TOGGLE_X, y + 6, s.nightOn); break;
+    case SR_NSTART: case SR_NEND: {
+      int m = row == SR_NSTART ? s.nightStart : s.nightEnd;
+      char t[8], ap[4], v[16];
+      fmtClock(s, m / 60, m % 60, t, ap);
+      snprintf(v, sizeof(v), "%s%s%s", t, ap[0] ? " " : "", ap);
+      c.fillCircle(STEP_MINUS_CX, y + SET_ROW_H / 2, 15, C_TOGGLE_OFF);
+      c.fillRect(STEP_MINUS_CX - 6, y + SET_ROW_H / 2 - 1, 12, 3, C_WHITE);
+      c.fillCircle(STEP_PLUS_CX, y + SET_ROW_H / 2, 15, C_TOGGLE_OFF);
+      c.fillRect(STEP_PLUS_CX - 6, y + SET_ROW_H / 2 - 1, 12, 3, C_WHITE);
+      c.fillRect(STEP_PLUS_CX - 1, y + SET_ROW_H / 2 - 6, 3, 12, C_WHITE);
+      c.textCentered((STEP_MINUS_CX + STEP_PLUS_CX) / 2, ty, v, F_BODY, C_APPLE_GREY2);
+      break;
+    }
+    case SR_RING: {
+      const char *nm = RING_NAMES[s.ringColor % RING_COLORS];
+      int w = c.textWidth(nm, F_BODY);
+      c.textRight(428, ty, nm, F_BODY, C_APPLE_GREY2);
+      c.fillCircle(428 - w - 18, y + SET_ROW_H / 2, 9, ringColorOf(s));
+      drawChevron(c, 446, y + SET_ROW_H / 2, false, rgb(99, 99, 102));
+      break;
+    }
+    case SR_UPNEXT: drawToggle(c, SET_TOGGLE_X, y + 6, s.upNextOn); break;
+    case SR_TERM: drawToggle(c, SET_TOGGLE_X, y + 6, s.term); break;
     case SR_FIRMWARE:
       if (s.otaProgress >= 0) {
         sprintf(buf, "Updating %d%%", s.otaProgress);
@@ -914,10 +1261,44 @@ static void renderPage(Canvas &c, const UiState &s, int page) {
   else renderSettings(c, s);
 }
 
+// Startup: the ring draws itself in around a dot.
+static void renderSplash(Canvas &c, const UiState &s) {
+  c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK);
+  float p = clamp01(s.splash);
+  const float cx = SCR_W / 2, cy = 136;
+  c.fillCircle(cx, cy, 6 + 4 * easeOut(p / 0.3f), C_WHITE);
+  int shown = (int)(RING_N * clamp01(p / 0.7f));
+  for (int i = 0; i < shown; i++) {
+    float ang = -(float)M_PI / 2 + (float)i / RING_N * 2 * (float)M_PI;
+    float grow = clamp01((p - (float)i / RING_N * 0.7f) / 0.25f);
+    float wave = 0.35f + 0.65f * (0.5f + 0.5f * sinf(i * 0.7f + p * 9));
+    float r0 = 58, r1 = r0 + 2 + 26 * wave * easeOut(grow);
+    c.line(cx + cosf(ang) * r0, cy + sinf(ang) * r0, cx + cosf(ang) * r1, cy + sinf(ang) * r1, 3,
+           mix565(C_BLACK, C_WHITE, (uint8_t)(255 * (0.4f + 0.6f * grow))));
+  }
+  if (p > 0.55f) {
+    uint8_t a = (uint8_t)(255 * clamp01((p - 0.55f) / 0.3f));
+    c.textCentered(SCR_W / 2, 236, "DeskCYD", F_TITLE, mix565(C_BLACK, C_WHITE, a));
+  }
+  if (s.statusSub[0]) c.textCentered(SCR_W / 2, 284, s.statusSub, F_SMALL, C_APPLE_GREY2);
+}
+
+// Old-monitor "power on": a bright line opens up into the picture.
+static void drawPowerOn(Canvas &c, float p) {
+  if (p >= 1) return;
+  float lw = SCR_W * easeIO(clamp01(p / 0.45f));
+  float lh = p < 0.45f ? 2 : 2 + 318 * easeIO(clamp01((p - 0.45f) / 0.4f));
+  float coverA = p < 0.85f ? 1 : 1 - (p - 0.85f) / 0.15f;
+  if (coverA > 0) c.fillRect(c.ox, c.oy, c.w, c.h, rgb(1, 6, 3), (uint8_t)(coverA * 255));
+  if (coverA > 0) c.fillRect((int)((SCR_W - lw) / 2), (int)((SCR_H - lh) / 2), (int)lw, (int)lh, rgb(185, 255, 208), (uint8_t)(coverA * 255));
+}
+
 // Draw whatever should currently be on screen.
 static void renderScreen(Canvas &c, const UiState &s) {
+  if (s.splash >= 0) { renderSplash(c, s); return; }
   if (s.otaProgress >= 0) { renderOta(c, s); return; }
   if (s.locOpen) { renderLocPicker(c, s); return; }
   if (s.plOpen) { renderPlaylists(c, s); return; }
   renderPage(c, s, s.page);
+  if (s.term && s.termPower < 1) drawPowerOn(c, s.termPower);
 }

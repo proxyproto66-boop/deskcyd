@@ -131,8 +131,13 @@ void drawRegion(int x, int y, int w, int h) {
   if (y < 0) { h += y; y = 0; }
   if (x + w > SCR_W) w = SCR_W - x;
   if (y + h > SCR_H) h = SCR_H - y;
+  // the screen controller takes rows in steps of 4: widen the area to match
+  int y1 = (y + h + 3) & ~3;
+  y &= ~3;
+  if (y1 > SCR_H) y1 = SCR_H;
+  h = y1 - y;
   if (w <= 0 || h <= 0) return;
-  int bh = cv.cap / w;
+  int bh = (cv.cap / w) & ~3;
   if (bh > h) bh = h;
   for (int yy = y; yy < y + h; yy += bh) {
     int hh = min(bh, y + h - yy);

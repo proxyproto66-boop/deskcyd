@@ -104,6 +104,62 @@ uint32_t fastPollUntil = 0, lyrRetryAt = 0;
 // speed readout (Serial log every 5 s)
 uint32_t perfFrames = 0, perfDrawUs = 0, perfAt = 0;
 void runCmd(const char *cmd);
+
+// ---------- smooth scrolling lists (Settings, playlists, locations) ----------
+// The finger moves the list directly; let go and it keeps gliding, slowing down. Pulled past
+// an end it stretches a little and springs back. Drawing happens in the main loop at a steady
+// rate, not on every touch reading.
+struct Scroller {
+  float pos = 0, vel = 0, grab = 0;
+  bool held = false;
+  uint32_t lastT = 0;
+};
+Scroller setSc, plSc, locSc;
+float rubber(float over) { const float D = 260; return (1 - 1 / (over * 0.55f / D + 1)) * D; }
+void scGrab(Scroller &s) { s.held = true; s.grab = s.pos; s.vel = 0; s.lastT = 0; }
+void scDrag(Scroller &s, float raw, float maxPos, uint32_t now) {
+  float p = raw;
+  if (p < 0) p = -rubber(-p);
+  else if (p > maxPos) p = maxPos + rubber(p - maxPos);
+  if (s.lastT && now > s.lastT) {
+    float v = (p - s.pos) * 1000.0f / (now - s.lastT);
+    s.vel = s.vel * 0.35f + v * 0.65f;
+  }
+  s.lastT = now;
+  s.pos = p;
+}
+void scRelease(Scroller &s, uint32_t now) {
+  s.held = false;
+  if (!s.lastT || now - s.lastT > 90) s.vel = 0;     // finger rested before lifting: no fling
+  s.vel = constrain(s.vel, -3500.0f, 3500.0f);
+}
+// one animation step; returns true while it is still moving
+bool scStep(Scroller &s, float maxPos, float dt) {
+  if (s.held) return false;
+  if (s.pos < 0 || s.pos > maxPos) {
+    float b = s.pos < 0 ? 0 : maxPos;
+    bool outward = (s.pos < 0 && s.vel < 0) || (s.pos > maxPos && s.vel > 0);
+    if (outward && fabsf(s.vel) > 40) {
+      s.vel *= expf(-dt * 22);                  // flung past the end: brake hard
+      s.pos += s.vel * dt;
+    } else {
+      s.vel = 0;
+      s.pos = b + (s.pos - b) * expf(-dt * 13);   // spring back
+      if (fabsf(s.pos - b) < 0.4f) s.pos = b;
+    }
+    return true;
+  }
+  if (s.vel == 0) return false;
+  s.vel *= expf(-dt * 2.6f);                    // friction
+  if (fabsf(s.vel) < 12) { s.vel = 0; return false; }
+  s.pos += s.vel * dt;
+  return true;
+}
+void scSet(Scroller &s, float p) { s.pos = p; s.vel = 0; s.held = false; }
+
+uint16_t *shadow = nullptr;        // copy of what is on the screen (page slides start from it)
+uint32_t lastMusicAt = 0;          // for the idle clock
+float pressVel[5] = {0, 0, 0, 0, 0};
 const char *profileName() { return ui.term ? "s3t" : "s3"; }
 
 enum TouchKind { T_NONE, T_TOP, T_SCRUB, T_BUTTON, T_LIST, T_ART, T_MAP, T_SET, T_LOCLIST, T_LOCINDEX, T_SLIDER,
@@ -122,6 +178,7 @@ struct TouchState {
   float ang = 0;          // cover drag: last finger angle
   float lyr0 = 0;         // lyrics drag: scroll at the start
   int sliderRow = -1;
+  bool stopTap = false;   // this touch stopped a gliding list: don't treat it as a tap
 } tch;
 
 // location picker: one query per level ("", "r=NA", "r=NA&c=US", "r=NA&c=US&s=MA")
@@ -235,6 +292,8 @@ void drawRegion(int x, int y, int w, int h) {
     renderScreen(cv, ui);
     if (ui.term && ui.splash < 0) termFilter(cv);
     lcd::push(cv.buf, w, x, yy, w, hh);
+    if (shadow)
+      for (int r = 0; r < hh; r++) memcpy(shadow + (size_t)(yy + r) * SCR_W + x, cv.buf + r * w, w * 2);
   }
 }
 
@@ -258,11 +317,17 @@ void slideTo(int newPage, int dir) {
     drawAll();
     return;
   }
-  pageCv.attach(pageA, SCR_W * SCR_H);
-  pageCv.setArea(0, 0, SCR_W, SCR_H);
-  renderScreen(pageCv, ui);                 // what is on screen now
-  if (ui.term) termFilter(pageCv);
+  uint16_t *oldPic = pageA;
+  if (shadow) {
+    oldPic = shadow;                        // exactly what is on screen now
+  } else {
+    pageCv.attach(pageA, SCR_W * SCR_H);
+    pageCv.setArea(0, 0, SCR_W, SCR_H);
+    renderScreen(pageCv, ui);
+    if (ui.term) termFilter(pageCv);
+  }
   ui.page = newPage;
+  if (newPage == 2) scSet(setSc, ui.setScroll);
   pageCv.attach(pageB, SCR_W * SCR_H);
   pageCv.setArea(0, 0, SCR_W, SCR_H);
   renderScreen(pageCv, ui);                 // the new page
@@ -275,14 +340,15 @@ void slideTo(int newPage, int dir) {
     float e = 1 - (1 - t) * (1 - t) * (1 - t);   // ease-out
     int sx = (int)(e * SCR_W + 0.5f);            // how far the new page has come in
     if (dir > 0) {
-      lcd::push(pageA + sx, SCR_W, 0, 0, SCR_W - sx, SCR_H);
+      lcd::push(oldPic + sx, SCR_W, 0, 0, SCR_W - sx, SCR_H);
       lcd::push(pageB, SCR_W, SCR_W - sx, 0, sx, SCR_H);
     } else {
       lcd::push(pageB + (SCR_W - sx), SCR_W, 0, 0, sx, SCR_H);
-      lcd::push(pageA, SCR_W, sx, 0, SCR_W - sx, SCR_H);
+      lcd::push(oldPic, SCR_W, sx, 0, SCR_W - sx, SCR_H);
     }
     if (t >= 1) break;
   }
+  if (shadow) memcpy(shadow, pageB, SCR_W * SCR_H * 2);   // the new page is what's on screen now
 }
 
 // ================================================================
@@ -409,7 +475,7 @@ bool fetchText(const char *tid) {
     if (w * h > t.cap) t.w = 0;        // too big for the buffer: leave it out
     else {
       if (bytes) memcpy(t.px, p, bytes);
-      t.w = w; t.h = h; t.scroll = scroll; t.offset = 0;
+      t.w = w; t.h = h; t.scroll = scroll; t.offset = 0; t.fpos = 0;
     }
     p += bytes;
   }
@@ -518,7 +584,7 @@ bool serviceCmds() {
 void pollPC() {
   bool ok = false;
   String body;
-  if (httpBegin("/api/now?fw=" + String(FW_VERSION) + "&dev=" DEVICE "&p=" + profileName(), 800, 1500)) {
+  if (httpBegin("/api/now?fw=" + String(FW_VERSION) + "&dev=" DEVICE "&p=" + profileName() + "&vs=" + String(ui.vizSens), 800, 1500)) {
     if (http.GET() == 200) { body = http.getString(); ok = true; http.end(); }
     else netReset();
   }
@@ -700,6 +766,7 @@ void fetchLocList(const char *query) {
   LOCK();
   ui.locCount = 0;
   ui.locScroll = 0;
+  scSet(locSc, 0);
   if (ok) {
     ui.locBuf[len] = 0;
     char *nl = strchr(ui.locBuf, '\n');
@@ -975,9 +1042,9 @@ void locJumpToLetter(int y) {
     locItem(ui, k, name, sizeof(name));
     if (toupper((unsigned char)name[0]) >= letter) { target = k; break; }
   }
-  int maxScroll = max(0, ui.locCount - PL_ROWS);
-  target = constrain(target, 0, maxScroll);
-  if (target != ui.locScroll) { ui.locScroll = target; drawAll(); }
+  int px = constrain(target * PL_ROW_H, 0, locMaxScroll(ui));
+  scSet(locSc, px);
+  if (px != ui.locScroll) { ui.locScroll = px; drawAll(); }
 }
 
 // ---------- settings ----------
@@ -1023,6 +1090,8 @@ void settingsTap(int x, int y) {
     case SR_RING: ui.ringColor = (ui.ringColor + 1) % RING_COLORS; prefs.putInt("ring", ui.ringColor); break;
     case SR_UPNEXT: ui.upNextOn = !ui.upNextOn; prefs.putBool("upnx", ui.upNextOn); break;
     case SR_TERM: setTerm(!ui.term); break;
+    case SR_IDLE: ui.idleOn = !ui.idleOn; prefs.putBool("idle", ui.idleOn); lastMusicAt = millis(); break;
+    case SR_SENS: ui.vizSens = (ui.vizSens + 1) % 3; prefs.putInt("vsens", ui.vizSens); break;
     case SR_FIRMWARE:
       if (updateAvailable(ui) && ui.otaProgress < 0) { queueCmd("ota"); return; }
       break;
@@ -1043,7 +1112,10 @@ void setSlider(int row, int x) {
     int m = 1 + (v * 59 + 50) / 100;
     if (m != ui.dimMin) { ui.dimMin = m; changed = true; }
   }
-  if (changed) drawRegion(0, setRowY(row) - ui.setScroll, SCR_W, SET_ROW_H);
+  if (changed) {
+    settingsPicRow(ui, row);
+    drawRegion(0, setRowY(row) - ui.setScroll, SCR_W, SET_ROW_H);
+  }
 }
 
 // ---------- Now Playing actions ----------
@@ -1052,6 +1124,7 @@ void openPlaylistPicker() {
   ui.plOpen = true;
   ui.plLoading = true;
   ui.plScroll = 0;
+  scSet(plSc, 0);
   queueCmd("playlists");
   drawAll();
 }
@@ -1121,13 +1194,13 @@ void onTouchDown(int x, int y) {
     if (x < 90 && y < PL_TOP - 4 && ui.locLevel > 0 && !ui.locLoading) { chirp(); locRequest(ui.locLevel - 1); return; }
     if (y >= PL_TOP && !ui.locLoading) {
       if (ui.locCount > LIST_INDEX_MIN && x >= LIST_INDEX_X - 8) { tch.kind = T_LOCINDEX; locJumpToLetter(y); }
-      else { tch.kind = T_LOCLIST; tch.listScroll0 = ui.locScroll; }
+      else { tch.kind = T_LOCLIST; tch.stopTap = fabsf(locSc.vel) > 60; scGrab(locSc); }
     }
     return;
   }
   if (ui.plOpen) {
     if (x > CLOSE_CX - 40 && y < PL_TOP - 4) { chirp(); ui.plOpen = false; drawAll(); return; }
-    if (y >= PL_TOP) { tch.kind = T_LIST; tch.listScroll0 = ui.plScroll; }
+    if (y >= PL_TOP) { tch.kind = T_LIST; tch.stopTap = fabsf(plSc.vel) > 60; scGrab(plSc); }
     return;
   }
   // A sideways drag that starts in this zone changes page; a tap still goes to whatever is under the finger.
@@ -1144,7 +1217,10 @@ void onTouchDown(int x, int y) {
   }
   if (ui.page == 2) {
     tch.kind = (y < TOP_H + 6) ? T_TOP : T_SET;
-    tch.listScroll0 = ui.setScroll;
+    if (tch.kind == T_SET) {
+      tch.stopTap = fabsf(setSc.vel) > 60 || setSc.pos < 0 || setSc.pos > setMaxScroll();   // a touch only stops a moving list
+      scGrab(setSc);
+    }
     // slider rows take sideways drags
     int row = setRowAt(y + ui.setScroll);
     if (tch.kind == T_SET && (row == SR_CHIRP || row == SR_DIMMIN) && x >= SLIDER_X0 - 24) {
@@ -1157,6 +1233,8 @@ void onTouchDown(int x, int y) {
   }
 
   // page 0
+  lastMusicAt = millis();
+  if (ui.idleP > 0.3f) { tch.kind = T_NONE; return; }    // first touch brings Now Playing back
   if (y < TOP_H + 6) { tch.kind = T_TOP; return; }
   if (ui.status[0]) return;
   if (!ui.active) { tch.kind = T_NPSWIPE; return; }
@@ -1260,20 +1338,12 @@ void onTouchMove(int x, int y) {
       ui.scrubMs = scrubFromX(x);
       redrawBar();
       break;
-    case T_LIST: {
-      int maxScroll = max(0, ui.plCount - PL_ROWS);
-      int s = tch.listScroll0 - dy / PL_ROW_H;
-      s = constrain(s, 0, maxScroll);
-      if (s != ui.plScroll) { ui.plScroll = s; drawAll(); }
+    case T_LIST:
+      if (tch.dragging || abs(dy) > 6) { tch.dragging = true; scDrag(plSc, plSc.grab - dy, plMaxScroll(ui), millis()); }
       break;
-    }
-    case T_LOCLIST: {
-      int maxScroll = max(0, ui.locCount - PL_ROWS);
-      int s = tch.listScroll0 - dy / (PL_ROW_H / 2);   // half-row steps: long lists scroll faster
-      s = constrain(s, 0, maxScroll);
-      if (s != ui.locScroll) { ui.locScroll = s; drawAll(); }
+    case T_LOCLIST:
+      if (tch.dragging || abs(dy) > 6) { tch.dragging = true; scDrag(locSc, locSc.grab - dy, locMaxScroll(ui), millis()); }
       break;
-    }
     case T_LOCINDEX:
       locJumpToLetter(y);
       break;
@@ -1290,11 +1360,7 @@ void onTouchMove(int x, int y) {
       setSlider(tch.sliderRow, x);
       break;
     case T_SET:
-      if (tch.dragging || abs(dy) > 6) {
-        tch.dragging = true;
-        int s = constrain(tch.listScroll0 - dy, 0, setMaxScroll());
-        if (s != ui.setScroll) { ui.setScroll = s; drawAll(); }
-      }
+      if (tch.dragging || abs(dy) > 6) { tch.dragging = true; scDrag(setSc, setSc.grab - dy, setMaxScroll(), millis()); }
       break;
     case T_ART: {
       if (tch.longDone) break;
@@ -1400,6 +1466,24 @@ void onTouchUp() {
           posOverrideUntil = millis() + 1500;
           ui.posMs = ms;
         }
+      } else if (!tch.moved) {
+        // tap: jump to the line under the finger
+        float cy = tch.y0 - LYR_Y - LYR_ANCHOR + ui.lyrScroll;
+        for (int i = 0; i < ui.lyrCount; i++) {
+          if (cy >= ui.lyrY[i] - 3 && cy < ui.lyrY[i] + ui.lyrH[i] + 3) {
+            chirp();
+            int ms = ui.lyrT[i] + 50;
+            char c[24];
+            sprintf(c, "seek:%d", ms);
+            queueCmd(c);
+            nf.netPosMs = ms;
+            nf.netPosAt = millis();
+            posOverrideUntil = millis() + 1500;
+            ui.posMs = ms;
+            ui.lyrCur = i;
+            break;
+          }
+        }
       } else {
         checkSongSwipe();
       }
@@ -1411,8 +1495,9 @@ void onTouchUp() {
       volLastTouch = millis();
       break;
     case T_LIST:
-      if (!tch.moved) {
-        int idx = ui.plScroll + (tch.y0 - PL_TOP) / PL_ROW_H;
+      scRelease(plSc, millis());
+      if (!tch.moved && !tch.stopTap) {
+        int idx = (tch.y0 - PL_TOP + ui.plScroll) / PL_ROW_H;
         if (idx >= 0 && idx < ui.plCount) {
           char c[48];
           snprintf(c, sizeof(c), "add:%s", nf.plIds[idx]);
@@ -1425,7 +1510,8 @@ void onTouchUp() {
       }
       break;
     case T_LOCLIST:
-      if (!tch.moved) locPick(ui.locScroll + (tch.y0 - PL_TOP) / PL_ROW_H);
+      scRelease(locSc, millis());
+      if (!tch.moved && !tch.stopTap) locPick((tch.y0 - PL_TOP + ui.locScroll) / PL_ROW_H);
       break;
     case T_MAP:
       if (!tch.dragging) toggleWeather();
@@ -1440,7 +1526,8 @@ void onTouchUp() {
       }
       break;
     case T_SET:
-      if (!tch.dragging && !tch.moved) settingsTap(tch.x0, tch.y0);
+      scRelease(setSc, millis());
+      if (!tch.dragging && !tch.moved && !tch.stopTap) settingsTap(tch.x0, tch.y0);
       break;
     default:
       break;
@@ -1621,6 +1708,7 @@ void commitSong(uint32_t now) {
     if (animate) {
       memcpy(ui.artOld, ui.art, ART_S * ART_S * 2);
       ui.artOldValid = ui.artValid;
+      ui.artOldGen = ui.artGen;
     }
     TextImg *live[4] = {&ui.t1, &ui.t2, &ui.ar, &ui.al};
     for (int i = 0; i < 4; i++) { TextImg t = *live[i]; *live[i] = stText[i]; stText[i] = t; }
@@ -1655,6 +1743,7 @@ void animateHalo(uint32_t now) {
   lastHalo = now;
   bool dirty = false;      // the whole left side must be drawn again
   bool boxDirty = false;   // only the ring square (ring, cover at rest, heart)
+  bool lyrDirty = false;   // only the lyrics
   ui.vizT += dt;
   // visualizer bars glide toward the PC's levels like soft springs: quick to rise with a
   // little bounce, smooth on the way down. Runs every frame, so Wi-Fi hiccups don't show.
@@ -1690,12 +1779,14 @@ void animateHalo(uint32_t now) {
   if (ui.lyrCount > 0 && ui.lyrP > 0 && !ui.lyrDrag) {
     int cur = -1;
     for (int i = 0; i < ui.lyrCount; i++) if ((int)ui.lyrT[i] <= ui.posMs) cur = i;
-    if (cur != ui.lyrCur) { ui.lyrCur = cur; dirty = true; }
+    if (cur != ui.lyrCur) { ui.lyrCur = cur; lyrDirty = true; }
     float target = ui.lyrY[cur < 0 ? 0 : cur];
     float d = target - ui.lyrScroll;
-    if (fabsf(d) > 0.3f) { ui.lyrScroll += d * min(1.0f, dt * 7); dirty = true; }
+    if (fabsf(d) > 0.3f) { ui.lyrScroll += d * min(1.0f, dt * 7); lyrDirty = true; }
   }
-  if (ui.lyrDrag) dirty = true;
+  if (ui.lyrDrag) lyrDirty = true;
+  bool lyrSteady = ui.lyrP >= 1 && ui.fishP <= 0 && ui.slide >= 1;
+  if (lyrDirty && !lyrSteady) dirty = true;
   // cover springs back upright a second after it is let go (with a little bounce)
   if (!ui.coverScrub && (ui.coverAngle != 0 || coverVel != 0) && now - coverReleasedAt > 1000) {
     coverVel += (-90 * ui.coverAngle - 11 * coverVel) * dt;
@@ -1739,19 +1830,43 @@ void animateHalo(uint32_t now) {
   if (atRest && !wasRest) needFull = true;  // one full pass to clean up after the animation
   wasRest = atRest;
   if (dirty) needFull = true;
-  if ((needFull || boxDirty) && now - lastLeftDraw >= 12) {
+  static bool lyrPending = false;
+  if (lyrDirty && lyrSteady) lyrPending = true;
+  bool doFull = needFull || (boxDirty && !atRest);
+  if ((doFull || boxDirty || lyrPending) && now - lastLeftDraw >= 12) {
     lastLeftDraw = now;
-    dirty = needFull;
     needFull = false;
     uint32_t us = micros();
-    if (dirty || !atRest) redrawLeft();
-    else drawRegion(RB_X0, RB_Y0, RB_S, RB_S);
+    if (doFull) redrawLeft();
+    else {
+      if (boxDirty) drawRegion(RB_X0, RB_Y0, RB_S, RB_S);
+      if (lyrPending) drawRegion(LYR_X, LYR_Y, LYR_W, LYR_H);
+    }
+    lyrPending = false;
     perfDrawUs += micros() - us;
     perfFrames++;
+  }
+  // buttons shrink a little while pressed and pop back (with a small bounce) when let go
+  bool pressMoving = false, iconMoving = false;
+  for (int i = 0; i < 5; i++) {
+    float target = ui.pressed == i ? 0.86f : 1.0f;
+    float x = ui.pressK[i], v = pressVel[i];
+    if (fabsf(x - target) < 0.002f && fabsf(v) < 0.01f) { ui.pressK[i] = target; pressVel[i] = 0; continue; }
+    v += (900 * (target - x) - 26 * v) * dt;
+    x += v * dt;
+    ui.pressK[i] = x; pressVel[i] = v;
+    if (i < 3) pressMoving = true; else iconMoving = true;
+  }
+  static uint32_t lastPressDraw = 0;
+  if ((pressMoving || iconMoving) && now - lastPressDraw >= 15) {
+    lastPressDraw = now;
+    if (pressMoving) redrawControls();
+    if (iconMoving) redrawIcons();
   }
   if (now - perfAt >= 5000) {
     if (perfFrames) Serial.printf("screen: %.1f fps, %lu ms per frame\n", perfFrames * 1000.0f / (now - perfAt),
                                   perfDrawUs / perfFrames / 1000);
+    ui.fps = (int)lroundf(perfFrames * 1000.0f / (now - perfAt));
     perfAt = now; perfFrames = 0; perfDrawUs = 0;
   }
   // volume bar fades away after you let go
@@ -1851,7 +1966,58 @@ void animate() {
 
   if (ui.page == 1) { animateMap(now); return; }
 
-  if (ui.page == 0 && ui.active && !ui.status[0]) {
+  // ---- smooth list scrolling ----
+  static uint32_t lastScrollDraw = 0;
+  if (now - lastScrollDraw >= 14) {
+    if (ui.locOpen) {
+      scStep(locSc, locMaxScroll(ui), adt);
+      int v = lroundf(locSc.pos);
+      if (v != ui.locScroll) { ui.locScroll = v; lastScrollDraw = now; drawRegion(0, PL_TOP - 8, SCR_W, SCR_H - PL_TOP + 8); }
+    } else if (ui.plOpen) {
+      scStep(plSc, plMaxScroll(ui), adt);
+      int v = lroundf(plSc.pos);
+      if (v != ui.plScroll) { ui.plScroll = v; lastScrollDraw = now; drawRegion(0, PL_TOP - 8, SCR_W, SCR_H - PL_TOP + 8); }
+    } else if (ui.page == 2) {
+      scStep(setSc, setMaxScroll(), adt);
+      int v = lroundf(setSc.pos);
+      if (v != ui.setScroll) {
+        bool line = (ui.setScroll > 4) != (v > 4);   // the line under the top bar comes or goes
+        ui.setScroll = v;
+        lastScrollDraw = now;
+        if (line) drawAll(); else drawRegion(0, TOP_H, SCR_W, SCR_H - TOP_H);
+      }
+    }
+  }
+  // ---- Settings > About > Visualizer row stays up to date ----
+  static uint32_t lastStatusRow = 0, statusSig = 0;
+  if (ui.page == 2 && !ui.plOpen && !ui.locOpen && now - lastStatusRow >= 1000 && !tch.down && setSc.vel == 0) {
+    lastStatusRow = now;
+    uint32_t sig = (ui.vizLive ? 1 : 0) | (ui.fps << 1) | ((uint32_t)ui.appVer << 10);
+    if (sig != statusSig) {
+      statusSig = sig;
+      int y = setRowY(SR_STATUS) - ui.setScroll;
+      if (y + SET_ROW_H > TOP_H && y < SCR_H) drawRegion(0, max(y, (int)TOP_H), SCR_W, SET_ROW_H);
+    }
+  }
+  // ---- idle clock: nothing played for 5 minutes -> big clock (setting) ----
+  if (ui.active && ui.playing) lastMusicAt = now;
+  if (!lastMusicAt) lastMusicAt = now;
+  {
+    bool want = ui.idleOn && ui.page == 0 && !ui.status[0] && !ui.plOpen && !ui.locOpen && now - lastMusicAt > 300000UL;
+    float target = want ? 1 : 0;
+    static uint32_t lastIdleDraw = 0, lastIdleMin = 0;
+    if (ui.idleP != target) {
+      ui.idleP += (target > ui.idleP ? 1 : -1) * adt / 0.8f;
+      if (ui.idleP < 0) ui.idleP = 0;
+      if (ui.idleP > 1) ui.idleP = 1;
+      if (now - lastIdleDraw >= 16 || ui.idleP == target) { lastIdleDraw = now; drawAll(); }
+    } else if (ui.idleP >= 1) {
+      uint32_t m = (uint32_t)((ui.utc + ui.tzoff) / 60);
+      if (m != lastIdleMin) { lastIdleMin = m; drawAll(); }
+    }
+  }
+
+  if (ui.page == 0 && ui.active && !ui.status[0] && ui.idleP <= 0) {
     if (nf.icons) { nf.icons = false; redrawIcons(); }
     if (nf.shrep) { nf.shrep = false; redrawShrep(); }
     if (nf.upnext) { nf.upnext = false; redrawUpNext(); }
@@ -1864,17 +2030,24 @@ void animate() {
       lastBarPx = px; lastSec = sec;
       redrawBar();
     }
-    // scrolling title line 2 / artist
-    if (now - lastMarquee >= 33 && now > marqueePauseUntil) {
+    // scrolling title line 2 / artist: glides at a steady 32 px/s (drawn ~60 times a second)
+    if (now - lastMarquee >= 16) {
+      float mdt = lastMarquee ? (now - lastMarquee) / 1000.0f : 0;
+      if (mdt > 0.1f) mdt = 0.1f;
       lastMarquee = now;
-      TextImg *lines[2] = {&ui.t2, &ui.ar};
-      int ys[2] = {T2_Y, AR_Y};
-      for (int i = 0; i < 2; i++) {
-        TextImg &t = *lines[i];
-        if (!t.scroll || t.w <= 0) continue;
-        t.offset = (t.offset + 1) % t.w;
-        drawRegion(TX, ys[i], TW, t.h);
-        if (t.offset == 0) marqueePauseUntil = now + 2000;
+      if (now > marqueePauseUntil) {
+        TextImg *lines[2] = {&ui.t2, &ui.ar};
+        int ys[2] = {T2_Y, AR_Y};
+        bool wrapped = false;
+        for (int i = 0; i < 2; i++) {
+          TextImg &t = *lines[i];
+          if (!t.scroll || t.w <= 0) continue;
+          t.fpos += 32 * mdt;
+          if (t.fpos >= t.w) { t.fpos = 0; wrapped = true; }
+          t.offset = (int)t.fpos;
+          drawRegion(TX, ys[i], TW, t.h);
+        }
+        if (wrapped) marqueePauseUntil = now + 2000;
       }
     }
   }
@@ -1965,6 +2138,7 @@ void setup() {
   pageA = (uint16_t *)heap_caps_malloc(SCR_W * SCR_H * 2, MALLOC_CAP_SPIRAM);
   pageB = (uint16_t *)heap_caps_malloc(SCR_W * SCR_H * 2, MALLOC_CAP_SPIRAM);
   if (!pageA || !pageB) { pageA = pageB = nullptr; Serial.println("No PSRAM: slides off"); }
+  shadow = (uint16_t *)heap_caps_malloc(SCR_W * SCR_H * 2, MALLOC_CAP_SPIRAM);
   ui.art = (uint16_t *)ps_malloc(ART_S * ART_S * 2);
   ui.artOld = (uint16_t *)ps_malloc(ART_S * ART_S * 2);
   stArt = (uint16_t *)ps_malloc(ART_S * ART_S * 2);
@@ -1997,6 +2171,8 @@ void setup() {
   ui.glow = prefs.getBool("glow", true);
   ui.chirpVol = prefs.getInt("chirp", 30);
   ui.ringColor = prefs.getInt("ring", 0) % RING_COLORS;
+  ui.vizSens = constrain(prefs.getInt("vsens", 1), 0, 2);
+  ui.idleOn = prefs.getBool("idle", false);
   ui.upNextOn = prefs.getBool("upnx", true);
   ui.term = prefs.getBool("term", false);
   ui.dimOn = prefs.getBool("dim", true);

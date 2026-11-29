@@ -3,12 +3,13 @@ Generates firmware/DeskCYD/fonts.h from Figtree (run by the GitHub build).
 Each font is stored as 4-bit anti-aliased glyphs in flash, so the CYD can draw
 smooth text without any font files of its own.
 
-usage: python make_fonts.py Figtree.ttf out/fonts.h
+usage: python make_fonts.py Figtree.ttf out/fonts.h [cyd|s3]
 """
 import sys
 from PIL import Image, ImageDraw, ImageFont
 
 FONT_PATH, OUT = sys.argv[1], sys.argv[2]
+PROFILE = sys.argv[3] if len(sys.argv) > 3 else "cyd"
 
 # name, pixel size, weight, first char, last char
 SPECS = [
@@ -19,6 +20,16 @@ SPECS = [
     ("F_LARGE", 30, 600, 32, 126),
     ("F_TEMP", 42, 300, 45, 58),   # '-', '.', '/', digits, ':' for the big temperature
 ]
+if PROFILE == "s3":   # 3.5" 480x320 board: everything about a third bigger
+    SPECS = [
+        ("F_TINY", 14, 600, 65, 90),   # A-Z index in long lists
+        ("F_SMALL", 16, 500, 32, 126),
+        ("F_BODY", 20, 500, 32, 126),
+        ("F_BODYB", 20, 700, 32, 126),
+        ("F_TITLE", 27, 700, 32, 126),
+        ("F_LARGE", 40, 600, 32, 126),
+        ("F_TEMP", 56, 300, 45, 58),
+    ]
 
 
 def load(size, weight):

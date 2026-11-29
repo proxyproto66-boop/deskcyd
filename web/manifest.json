@@ -1,6 +1,6 @@
 {
-  "name": "DeskCYD",
-  "version": "__VERSION__",
+  "name": "DeskCYD (CYD 2.8-inch)",
+  "version": "29",
   "new_install_prompt_erase": true,
   "builds": [
     {

@@ -82,7 +82,7 @@ UPDATE_CHECK_SECONDS = 1800
 lock = threading.Lock()
 state = {
     "active": False, "playing": False, "pos_ms": 0, "dur_ms": 0,
-    "bg": 0x18E3, "tid": "", "aid": "", "liked": -1, "sp": False,
+    "bg": 0x18E3, "lc": 0xFFFFFF, "tid": "", "aid": "", "liked": -1, "sp": False,
     "app": APP_VERSION, "fwl": 0, "fwr": False,
     "lid": "", "fish": 0, "shuf": -1, "rep": -1, "vol": -1, "next": "",
 }
@@ -399,6 +399,7 @@ async def poll_once():
                 img, avg = process_art(raw, bg_rgb)
         except Exception:
             img = None
+        lc = light_color(img) if img is not None else 0xFFFFFF
         new_bg565 = rgb565(tint(avg, 64))
         new_bg = from565(new_bg565)          # exactly the color the screen will fill with
         built = {}
@@ -415,6 +416,7 @@ async def poll_once():
             bg_rgb = new_bg
             media.update(built)
             state["bg"] = new_bg565
+            state["lc"] = lc
             state["aid"] = built["cyd"]["aid"]     # older firmware reads these
             state["tid"] = built["cyd"]["tid"]
 
@@ -820,6 +822,37 @@ def packed(body):
         _packed.clear()
     _packed[key] = (body, z)
     return z
+
+
+def light_color(img):
+    """The cover's most vivid main colour, made bright and strong for the RGB light (0xRRGGBB).
+    Pixels are grouped by hue; the group with the most colourful pixels wins, so a dark cover
+    with a red logo gives red. A black-and-white cover gives white."""
+    import colorsys
+    small = img.convert("RGB").resize((40, 40))
+    bins = [[0.0, 0.0, 0.0, 0.0] for _ in range(24)]      # weight, r, g, b
+    for r, g, b in small.getdata():
+        h, sat, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+        w = (sat ** 2) * v
+        if w < 0.02:
+            continue
+        k = int(h * 24) % 24
+        bins[k][0] += w
+        bins[k][1] += r * w
+        bins[k][2] += g * w
+        bins[k][3] += b * w
+    # neighbouring hues count together (a red that's partly orange is still one colour)
+    best, best_w = None, 0.0
+    for k in range(24):
+        tw = bins[k][0] + 0.5 * (bins[k - 1][0] + bins[(k + 1) % 24][0])
+        if tw > best_w:
+            best, best_w = k, tw
+    if best is None or best_w < 8:
+        return 0xFFFFFF
+    w, r, g, b = bins[best]
+    h, sat, v = colorsys.rgb_to_hsv(r / w / 255, g / w / 255, b / w / 255)
+    r, g, b = colorsys.hsv_to_rgb(h, max(sat, 0.75), 1.0)
+    return (int(r * 255) << 16) | (int(g * 255) << 8) | int(b * 255)
 
 
 def ascii_fold(text):

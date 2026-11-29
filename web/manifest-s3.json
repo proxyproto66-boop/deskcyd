@@ -1,0 +1,11 @@
+{
+  "name": "DeskCYD (3.5-inch ESP32-S3)",
+  "version": "__VERSION__",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32-S3",
+      "parts": [{ "path": "DeskS3.bin", "offset": 0 }]
+    }
+  ]
+}

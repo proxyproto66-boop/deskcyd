@@ -52,9 +52,14 @@ from winsdk.windows.storage.streams import Buffer, DataReader, InputStreamOption
 HTTP_PORT = 8765          # port the CYD talks to
 DISCOVERY_PORT = 47800    # UDP port used so the CYD can find this PC
 SPOTIFY_REDIRECT_PORT = 8766
-ART_SIZE = 140            # must match ART_S in the firmware
-TEXT_W = 140              # must match TW in the firmware
-SCROLL_MAX_W = 480        # must match the firmware's scroll buffers
+# Sizes per screen (must match the firmware): album art, text column width, widest
+# scrolling line, art corner radius, and (font size, line height) for title / artist / album.
+PROFILES = {
+    "cyd": {"art": 140, "tw": 140, "scroll": 480, "radius": 6, "t": (19, 24), "a": (15, 20), "al": (13, 18)},
+    "s3": {"art": 196, "tw": 226, "scroll": 640, "radius": 8, "t": (25, 32), "a": (20, 27), "al": (17, 24)},
+}
+# Firmware file for each kind of screen (the CYD stays on its last version)
+DEVICES = {"cyd": "DeskCYD-app.bin", "s3": "DeskS3-app.bin"}
 POLL_SECONDS = 0.4
 PREFER_APP = "spotify"
 UPDATE_CHECK_SECONDS = 1800
@@ -66,12 +71,14 @@ state = {
     "bg": 0x18E3, "tid": "", "aid": "", "liked": -1, "sp": False,
     "app": APP_VERSION, "fwl": 0, "fwr": False,
 }
-art_raw = b""
-text_blob = b""
-cyd_fw = 0                # firmware version the CYD reports
-fw_latest = 0             # newest firmware on the website
+media = {p: {"art": b"", "text": b"", "aid": "", "tid": ""} for p in PROFILES}   # per screen size
 app_latest = 0            # newest PC app on the website
-fw_file = os.path.join(APP_DIR, "DeskCYD-app.bin")
+fw_info = {d: {"latest": 0, "have": 0} for d in DEVICES}   # firmware per kind of screen
+media_last_ok = time.time()
+
+
+def fw_file(dev):
+    return os.path.join(APP_DIR, DEVICES.get(dev, DEVICES["cyd"]))
 
 loop = None
 manager = None
@@ -118,8 +125,7 @@ def process_art(raw, bg_rgb):
     s = min(w, h)
     img = img.crop(((w - s) // 2, (h - s) // 2, (w - s) // 2 + s, (h - s) // 2 + s))
     avg = img.resize((1, 1), Image.BOX).getpixel((0, 0))
-    img = img.resize((ART_SIZE, ART_SIZE), Image.LANCZOS)
-    return img, avg
+    return img, avg   # full size; each screen gets its own size later
 
 
 def round_corners(img, bg_rgb, radius=6):
@@ -224,36 +230,36 @@ def ellipsize(text, width, size, bold):
     return text.rstrip() + "…"
 
 
-def line_image(text, size, bold, color, bg_rgb, h, allow_scroll):
-    """Returns (w, h, scroll, raw565). Static lines are TEXT_W wide; long ones scroll."""
+def line_image(text, size, bold, color, bg_rgb, h, allow_scroll, tw, smax):
+    """Returns (w, h, scroll, raw565). Static lines are tw wide; long ones scroll."""
     w_needed = text_width(text, size, bold)
-    if w_needed <= TEXT_W or not allow_scroll:
-        text = ellipsize(text, TEXT_W, size, bold)
-        img = Image.new("RGB", (TEXT_W, h), bg_rgb)
+    if w_needed <= tw or not allow_scroll:
+        text = ellipsize(text, tw, size, bold)
+        img = Image.new("RGB", (tw, h), bg_rgb)
         draw_text(img, 0, h / 2, text, size, bold, color)
-        return TEXT_W, h, False, to_raw565(img)
+        return tw, h, False, to_raw565(img)
     gap = 48
     w = int(w_needed) + gap
-    if w > SCROLL_MAX_W:
-        text = ellipsize(text, SCROLL_MAX_W - gap, size, bold)
+    if w > smax:
+        text = ellipsize(text, smax - gap, size, bold)
         w = int(text_width(text, size, bold)) + gap
     img = Image.new("RGB", (w, h), bg_rgb)
     draw_text(img, 0, h / 2, text, size, bold, color)
     return w, h, True, to_raw565(img)
 
 
-def wrap_two(text, size, bold):
+def wrap_two(text, size, bold, tw):
     """First line that fits, and the rest."""
-    if text_width(text, size, bold) <= TEXT_W:
+    if text_width(text, size, bold) <= tw:
         return text, ""
     words = text.split(" ")
     line = ""
     for i, wd in enumerate(words):
         test = (line + " " + wd).strip()
-        if text_width(test, size, bold) > TEXT_W:
+        if text_width(test, size, bold) > tw:
             if not line:   # one long word (or no spaces, e.g. Japanese): break by characters
                 cut = len(wd)
-                while cut > 1 and text_width(wd[:cut], size, bold) > TEXT_W:
+                while cut > 1 and text_width(wd[:cut], size, bold) > tw:
                     cut -= 1
                 return wd[:cut], (wd[cut:] + " " + " ".join(words[i + 1:])).strip()
             return line, " ".join(words[i:])
@@ -261,16 +267,19 @@ def wrap_two(text, size, bold):
     return line, ""
 
 
-def build_text_blob(title, artist, album, bg_rgb):
+def build_text_blob(title, artist, album, bg_rgb, prof):
+    P = PROFILES[prof]
+    tw, sm = P["tw"], P["scroll"]
+    (ts, th), (as_, ah), (ls, lh) = P["t"], P["a"], P["al"]
     title = title or "Unknown title"
-    l1, rest = wrap_two(title, 19, True)
-    parts = [line_image(l1, 19, True, (255, 255, 255), bg_rgb, 24, False)]
+    l1, rest = wrap_two(title, ts, True, tw)
+    parts = [line_image(l1, ts, True, (255, 255, 255), bg_rgb, th, False, tw, sm)]
     if rest:
-        parts.append(line_image(rest, 19, True, (255, 255, 255), bg_rgb, 24, True))
+        parts.append(line_image(rest, ts, True, (255, 255, 255), bg_rgb, th, True, tw, sm))
     else:
         parts.append((0, 0, False, b""))
-    parts.append(line_image(artist or "", 15, False, (179, 179, 179), bg_rgb, 20, True))
-    parts.append(line_image(album or "", 13, False, (138, 138, 138), bg_rgb, 18, False))
+    parts.append(line_image(artist or "", as_, False, (179, 179, 179), bg_rgb, ah, True, tw, sm))
+    parts.append(line_image(album or "", ls, False, (138, 138, 138), bg_rgb, lh, False, tw, sm))
     out = bytearray()
     for w, h, scroll, raw in parts:
         out += bytes([w & 255, w >> 8, h & 255, h >> 8, 1 if scroll else 0, 0])
@@ -318,7 +327,7 @@ bg_rgb = (24, 24, 24)
 
 
 async def poll_once():
-    global art_raw, text_blob, current_key, key_changed_at, art_refetched, bg_rgb
+    global current_key, key_changed_at, art_refetched, bg_rgb
     global current_title, current_artist
     s = pick_session()
     if s is None:
@@ -356,17 +365,23 @@ async def poll_once():
         except Exception:
             img = None
         new_bg565 = rgb565(tint(avg, 64))
-        new_bg = from565(new_bg565)          # exactly the color the CYD will fill with
-        art = round_corners(img, new_bg) if img is not None else None
-        art_bytes = to_raw565(art) if art is not None else b""
-        blob = build_text_blob(title, artist, album, new_bg)
+        new_bg = from565(new_bg565)          # exactly the color the screen will fill with
+        built = {}
+        for prof, P in PROFILES.items():     # one set of pictures per screen size
+            art_bytes = b""
+            if img is not None:
+                a = img.resize((P["art"], P["art"]), Image.LANCZOS)
+                art_bytes = to_raw565(round_corners(a, new_bg, P["radius"]))
+            blob = build_text_blob(title, artist, album, new_bg, prof)
+            built[prof] = {"art": art_bytes, "text": blob,
+                           "aid": hashlib.md5(art_bytes).hexdigest()[:8] if art_bytes else "",
+                           "tid": hashlib.md5(blob).hexdigest()[:8]}
         with lock:
             bg_rgb = new_bg
-            art_raw = art_bytes
-            text_blob = blob
+            media.update(built)
             state["bg"] = new_bg565
-            state["aid"] = hashlib.md5(art_bytes).hexdigest()[:8] if art_bytes else ""
-            state["tid"] = hashlib.md5(blob).hexdigest()[:8]
+            state["aid"] = built["cyd"]["aid"]     # older firmware reads these
+            state["tid"] = built["cyd"]["tid"]
 
     pos = dur = 0.0
     try:
@@ -387,15 +402,18 @@ async def poll_once():
 
 
 async def media_main():
-    global manager, poll_now
+    global manager, poll_now, media_last_ok
     poll_now = asyncio.Event()
     manager = await MediaManager.request_async()
     print("Watching Windows media sessions.")
     while True:
         try:
-            await poll_once()
+            await asyncio.wait_for(poll_once(), 6)
+        except asyncio.TimeoutError:
+            print("poll took too long")
         except Exception as e:
             print("poll error:", e)
+        media_last_ok = time.time()
         try:
             await asyncio.wait_for(poll_now.wait(), POLL_SECONDS)
         except asyncio.TimeoutError:
@@ -440,7 +458,21 @@ def media_thread():
     global loop
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-    loop.run_until_complete(media_main())
+    try:
+        loop.run_until_complete(media_main())
+    except Exception as e:
+        print("media loop stopped:", e)
+
+
+def media_watchdog():
+    """If talking to Windows' media controls gets stuck, start that part over."""
+    global media_last_ok
+    while True:
+        time.sleep(5)
+        if time.time() - media_last_ok > 20:
+            print("media connection stuck - restarting it")
+            media_last_ok = time.time()
+            threading.Thread(target=media_thread, daemon=True).start()
 
 
 def run_async(coro, timeout=4):
@@ -668,34 +700,36 @@ def fetch(url, timeout=20):
 
 
 def check_updates():
-    global fw_latest, app_latest
+    global app_latest
     try:
         info = json.loads(fetch(SITE + "version.json?t=" + str(int(time.time()))))
         v = int(info.get("version", 0))
     except Exception as e:
         print("update check failed:", e)
         return
-    fw_latest = app_latest = v
-    have = 0
-    try:
-        with open(fw_file + ".ver", "r") as fh:
-            have = int(fh.read().strip() or 0)
-    except Exception:
-        pass
-    if v > have:
+    app_latest = int(info.get("app", v))
+    for dev, name in DEVICES.items():
+        latest = int(info.get(dev, v if dev == "cyd" else 0))
+        path = fw_file(dev)
+        have = 0
         try:
-            data = fetch(SITE + "DeskCYD-app.bin?v=" + str(v), timeout=60)
-            with open(fw_file, "wb") as fh:
-                fh.write(data)
-            with open(fw_file + ".ver", "w") as fh:
-                fh.write(str(v))
-            have = v
-            print("downloaded firmware v", v)
-        except Exception as e:
-            print("firmware download failed:", e)
-    with lock:
-        state["fwl"] = v
-        state["fwr"] = have >= v and os.path.exists(fw_file)
+            with open(path + ".ver", "r") as fh:
+                have = int(fh.read().strip() or 0)
+        except Exception:
+            pass
+        if latest > have:
+            try:
+                data = fetch(SITE + name + "?v=" + str(latest), timeout=90)
+                with open(path, "wb") as fh:
+                    fh.write(data)
+                with open(path + ".ver", "w") as fh:
+                    fh.write(str(latest))
+                have = latest
+                print("downloaded", dev, "firmware v", latest)
+            except Exception as e:
+                print(dev, "firmware download failed:", e)
+        with lock:
+            fw_info[dev] = {"latest": latest, "have": have if os.path.exists(path) else 0}
     refresh_menu()
 
 
@@ -857,11 +891,13 @@ def loc_list(r, c, s):
 # HTTP API for the CYD
 # =====================================================================
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"   # lets the screen keep one connection open
+    timeout = 60                    # close connections that sit idle
+
     def _send(self, code, body, ctype):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
@@ -869,19 +905,25 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj).encode(), "application/json")
 
     def do_GET(self):
-        global cyd_fw
         url = urlparse(self.path)
         q = parse_qs(url.query)
         p = url.path
+        prof = q.get("p", ["cyd"])[0]
+        if prof not in PROFILES:
+            prof = "cyd"
+        dev = q.get("dev", ["cyd"])[0]
+        if dev not in DEVICES:
+            dev = "cyd"
         if p == "/api/now":
-            try:
-                cyd_fw = int(q.get("fw", ["0"])[0])
-            except ValueError:
-                pass
             now = time.time()
             tzoff = int(datetime.now().astimezone().utcoffset().total_seconds())
             with lock:
                 st = dict(state)
+                st["tid"] = media[prof]["tid"]
+                st["aid"] = media[prof]["aid"]
+                fi = fw_info[dev]
+            st["fwl"] = fi["latest"]
+            st["fwr"] = fi["have"] >= fi["latest"] > 0
             st["epoch"] = int(now)
             st["tz"] = tzoff
             # old firmware compatibility
@@ -890,11 +932,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(st)
         elif p == "/api/text":
             with lock:
-                body = text_blob
+                body = media[prof]["text"]
             self._send(200 if body else 404, body or b"none", "application/octet-stream")
         elif p == "/api/art":
             with lock:
-                body = art_raw
+                body = media[prof]["art"]
             if body:
                 self._send(200, body, "application/octet-stream")
             else:
@@ -922,7 +964,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, loc_list(g("r"), g("c"), g("s")), "text/plain")
         elif p == "/api/firmware":
             try:
-                with open(fw_file, "rb") as fh:
+                with open(fw_file(dev), "rb") as fh:
                     body = fh.read()
                 self._send(200, body, "application/octet-stream")
             except Exception:
@@ -1164,6 +1206,7 @@ def main():
         set_autostart(True)   # keep the path current after updates / moves
 
     threading.Thread(target=media_thread, daemon=True).start()
+    threading.Thread(target=media_watchdog, daemon=True).start()
     threading.Thread(target=beacon_thread, daemon=True).start()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(target=update_thread, daemon=True).start()

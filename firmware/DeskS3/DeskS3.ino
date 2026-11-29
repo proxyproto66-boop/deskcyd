@@ -1325,7 +1325,6 @@ void setup() {
   if (!sound::begin()) Serial.println("speaker setup failed (tap sound off)");
   rgbLedWrite(RGB_LED, 0, 0, 0);
   i2cScan();          // diagnostics for the serial log
-  lcd::readDiag();
 
   bootMenu();
   if (strlen(PC_IP_MANUAL) > 0) {

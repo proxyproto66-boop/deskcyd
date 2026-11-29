@@ -440,6 +440,27 @@ static void tick(int vol) {
 // =====================================================================
 namespace glow {
 
+// The board's light is an RGBW LED (the maker's examples drive it as "NEO_GRBW"): it wants
+// 32 bits per update (green, red, blue, white). Sending only 24 (like rgbLedWrite does) leaves
+// it waiting for more, which is why it stayed dark.
+static bool rmtReady = false;
+static void sendGRBW(uint8_t r, uint8_t g, uint8_t b, uint8_t w) {
+  if (!rmtReady) rmtReady = rmtInit(RGB_LED, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_1, 10000000);   // 0.1 us ticks
+  if (!rmtReady) return;
+  rmt_data_t d[32];
+  const uint8_t bytes[4] = {g, r, b, w};
+  int i = 0;
+  for (int k = 0; k < 4; k++) {
+    for (int bit = 7; bit >= 0; bit--) {
+      bool one = (bytes[k] >> bit) & 1;
+      d[i].level0 = 1; d[i].duration0 = one ? 6 : 3;    // high 0.6 / 0.3 us
+      d[i].level1 = 0; d[i].duration1 = one ? 6 : 9;    // low  0.6 / 0.9 us
+      i++;
+    }
+  }
+  rmtWrite(RGB_LED, d, 32, RMT_WAIT_FOR_EVER);
+}
+
 static float cr = 0, cg = 0, cb = 0;      // current
 static float tr = 0, tg = 0, tb = 0;      // target
 static uint32_t last = 0;
@@ -460,7 +481,7 @@ static void update(float k) {
   cb += (tb - cb) * a;
   int r = (int)(cr * k + 0.5f), g = (int)(cg * k + 0.5f), b = (int)(cb * k + 0.5f);
   if (r != lr || g != lg || b != lb) {
-    rgbLedWrite(RGB_LED, r, g, b);
+    sendGRBW(r, g, b, 0);
     lr = r; lg = g; lb = b;
   }
 }

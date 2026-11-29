@@ -1,12 +1,12 @@
 """
 Generates firmware/DeskCYD/mapdata.h: the USA day and night satellite pictures
-(NASA Blue Marble + Black Marble), cut to 320 x 240 for the CYD. Run by the GitHub build.
+(NASA Blue Marble + Black Marble), cut to the screen size (320 x 240 for the CYD, 480 x 320 for the 3.5-inch board). Run by the GitHub build.
 
 The map is a simple "equirectangular" projection with the longitude squashed by
 cos(MID_LAT), so every screen row is one latitude and every column one longitude.
 That lets the CYD work out day/night for each pixel very quickly.
 
-usage: python make_map.py day.jpg night.jpg out/mapdata.h [preview_dir]
+usage: python make_map.py day.jpg night.jpg out/mapdata.h [preview_dir] [WxH]
 """
 import math
 import os
@@ -17,6 +17,9 @@ from PIL import Image, ImageEnhance
 Image.MAX_IMAGE_PIXELS = None
 
 W, H = 320, 240
+for _a in sys.argv[5:]:            # optional size, e.g. 480x320 for the 3.5" board
+    if "x" in _a:
+        W, H = (int(v) for v in _a.split("x"))
 LON_W, LON_E = -125.5, -65.5          # left / right edge of the screen
 MID_LAT = 37.5                        # centre latitude of the screen
 PX_PER_DEG_LON = W / (LON_E - LON_W)
@@ -28,7 +31,7 @@ BAYER = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]]
 
 
 def crop_world(path):
-    """Cut the map area out of a whole-world (equirectangular) picture and size it to 320x240."""
+    """Cut the map area out of a whole-world (equirectangular) picture and size it to W x H."""
     img = Image.open(path).convert("RGB")
     iw, ih = img.size
     x0 = (LON_W + 180) / 360 * iw

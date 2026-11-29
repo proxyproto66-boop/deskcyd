@@ -70,7 +70,8 @@ TERM_BG = (3, 17, 10)          # terminal mode background (must match the firmwa
 TERM_FG = (93, 255, 150)
 LYR_W = 228                    # lyrics column width on the 3.5" screen
 VIZ_PORT = 47801               # UDP port the screen listens on for visualizer levels
-VIZ_BANDS = 36
+VIZ_BANDS = 24                 # mirrored on the screen: 48 bars
+VIZ_HZ = 60
 # Firmware file for each kind of screen (the CYD stays on its last version)
 DEVICES = {"cyd": "DeskCYD-app.bin", "s3": "DeskS3-app.bin"}
 POLL_SECONDS = 0.4
@@ -767,6 +768,59 @@ def spotify_refresh_track():
         state["liked"] = -1 if liked is None else (1 if liked else 0)
 
 
+def rle16(data):
+    """Pack runs of the same 16-bit value (the screen unpacks it). Title pictures and lyrics
+    are mostly plain background, so this makes them several times smaller to send."""
+    if len(data) % 2:
+        data += b"\0"
+    w = array.array("H")
+    w.frombytes(data)
+    n = len(w)
+    out = array.array("H")
+    i = lit = 0
+
+    def flush_lit(a, b):
+        while a < b:
+            k = min(b - a, 0x7FFF)
+            out.append(k)
+            out.extend(w[a:a + k])
+            a += k
+
+    while i < n:
+        v = w[i]
+        j = i + 1
+        while j < n and w[j] == v:
+            j += 1
+        if j - i >= 3:
+            flush_lit(lit, i)
+            r = j - i
+            while r > 0:
+                k = min(r, 0x7FFF)
+                out.append(0x8000 | k)
+                out.append(v)
+                r -= k
+            lit = j
+        i = j
+    flush_lit(lit, n)
+    return b"RZ" + struct.pack("<I", len(data)) + out.tobytes()
+
+
+_packed = {}
+
+
+def packed(body):
+    """rle16 with a small cache (the screen may ask for the same thing more than once)."""
+    key = id(body)
+    hit = _packed.get(key)
+    if hit and hit[0] is body:
+        return hit[1]
+    z = rle16(body)
+    if len(_packed) > 12:
+        _packed.clear()
+    _packed[key] = (body, z)
+    return z
+
+
 def ascii_fold(text):
     return unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode()
 
@@ -796,28 +850,48 @@ def up_next_refresh():
 LRC_LINE = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\](.*)")
 
 
+def clean_title(t):
+    """'Song (feat. X) - Remastered 2011' -> 'Song'"""
+    t = re.sub(r"\s*[\(\[][^\)\]]*(feat|ft\.|with|remaster|version|live|edit|mix|mono|stereo|deluxe)[^\)\]]*[\)\]]", "", t, flags=re.I)
+    t = re.sub(r"\s+-\s+.*(remaster|version|live|edit|mix|mono|stereo|single|from).*$", "", t, flags=re.I)
+    return t.strip() or t
+
+
 def lrclib(title, artist, album, dur):
     ua = {"User-Agent": "DeskCYD (https://github.com/proxyproto66-boop/deskcyd)"}
-    tries = [("https://lrclib.net/api/get?" + urllib.parse.urlencode(
-        {"track_name": title, "artist_name": artist, "album_name": album, "duration": int(round(dur))}), False)]
-    tries.append(("https://lrclib.net/api/search?" + urllib.parse.urlencode(
-        {"track_name": title, "artist_name": artist}), True))
-    for url, is_search in tries:
+    main_artist = re.split(r",|&| feat\.? | ft\.? | x ", artist or "", flags=re.I)[0].strip() or artist
+    ct = clean_title(title)
+    tries = []
+    if dur:
+        tries.append(("get", {"track_name": title, "artist_name": artist, "album_name": album, "duration": int(round(dur))}))
+        if ct != title or main_artist != artist:
+            tries.append(("get", {"track_name": ct, "artist_name": main_artist, "album_name": album, "duration": int(round(dur))}))
+    tries.append(("search", {"track_name": title, "artist_name": artist}))
+    if ct != title or main_artist != artist:
+        tries.append(("search", {"track_name": ct, "artist_name": main_artist}))
+    tries.append(("search", {"q": f"{ct} {main_artist}"}))
+    for kind, params in tries:
+        url = f"https://lrclib.net/api/{kind}?" + urllib.parse.urlencode({k: v for k, v in params.items() if v})
         try:
             req = urllib.request.Request(url, headers=ua)
             with urllib.request.urlopen(req, timeout=10) as r:
                 data = json.loads(r.read())
-        except Exception:
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                print("lyrics lookup error:", kind, e.code)
             continue
-        items = data if is_search else [data]
+        except Exception as e:
+            print("lyrics lookup error:", kind, e)
+            continue
+        items = data if kind == "search" else [data]
         for it in items or []:
             if not it:
                 continue
-            if it.get("instrumental"):
-                return []
             synced = it.get("syncedLyrics")
-            if synced and (not is_search or not dur or abs((it.get("duration") or dur) - dur) < 8):
+            if synced and (kind == "get" or not dur or abs((it.get("duration") or dur) - dur) < 8):
                 return synced
+            if kind == "get" and it.get("instrumental"):
+                return []
     return None
 
 
@@ -887,6 +961,13 @@ def lyrics_fetch(key, title, artist, album, dur):
 # Visualizer: what the PC is playing -> 36 bar levels -> the screen, 30 times a second (UDP)
 # =====================================================================
 def viz_thread():
+    """Bars that react to the music, not just to loudness.
+
+    Each band is compared with its own recent average, so a song that is loud all the way
+    through still moves: a bar jumps when its part of the sound rises above what it has been
+    doing (a drum hit, a voice coming in) and falls back when it settles. Bass hits are found
+    separately and sent as their own value (the ring swells and the light pulses on them).
+    """
     try:
         import numpy as np
         import pyaudiowpatch as pyaudio
@@ -895,8 +976,6 @@ def viz_thread():
         return
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     N = 2048
-    peak = 1e-3
-    smooth = None
     while True:
         p = stream = None
         try:
@@ -911,33 +990,82 @@ def viz_thread():
             rate = int(spk["defaultSampleRate"])
             ch = max(1, int(spk["maxInputChannels"]))
             stream = p.open(format=pyaudio.paFloat32, channels=ch, rate=rate, input=True,
-                            input_device_index=spk["index"], frames_per_buffer=1024)
+                            input_device_index=spk["index"], frames_per_buffer=512)
             freqs = np.fft.rfftfreq(N, 1 / rate)
-            edges = np.geomspace(45, min(15000, rate / 2 - 100), VIZ_BANDS + 1)
-            idx = [np.where((freqs >= edges[i]) & (freqs < edges[i + 1]))[0] for i in range(VIZ_BANDS)]
-            idx = [ix if len(ix) else np.array([int(np.argmin(abs(freqs - edges[i])))]) for i, ix in enumerate(idx)]
+            edges = np.geomspace(40, min(14000, rate / 2 - 100), VIZ_BANDS + 1)
+            idx = []
+            for i in range(VIZ_BANDS):
+                ix = np.where((freqs >= edges[i]) & (freqs < edges[i + 1]))[0]
+                if not len(ix):
+                    ix = np.array([int(np.argmin(abs(freqs - (edges[i] + edges[i + 1]) / 2)))])
+                idx.append(ix)
+            bass_ix = np.where((freqs >= 40) & (freqs < 130))[0]
             win = np.hanning(N).astype(np.float32)
             buf = np.zeros(N, dtype=np.float32)
-            started = time.time()
+            mean = np.full(VIZ_BANDS, -60.0)      # each band's recent average level (dB)
+            var = np.full(VIZ_BANDS, 36.0)        # ... and how much it usually moves
+            fast = np.full(VIZ_BANDS, -60.0)      # a quicker average, for "something just started"
+            bass_avg, kick = -60.0, 0.0
+            loud_max = -60.0
+            warm = False                          # averages start from the music itself
+            heard = 0
+            last = time.time()
             print("visualizer listening on:", spk["name"])
             while True:
                 t0 = time.time()
+                dt = min(0.1, max(0.001, t0 - last))
+                last = t0
                 avail = stream.get_read_available()
+                got = False
                 if avail > 0:
                     raw = stream.read(avail, exception_on_overflow=False)
                     x = np.frombuffer(raw, dtype=np.float32)
                     if ch > 1:
                         x = x[: len(x) // ch * ch].reshape(-1, ch).mean(axis=1)
                     buf = np.concatenate([buf, x])[-N:]
+                    got = len(x) > 0
+                if not got:
+                    buf = buf * 0.6        # nothing playing: let it fade
+                power = np.abs(np.fft.rfft(buf * win)) ** 2
+                bands = np.array([power[ix].mean() for ix in idx])
+                L = 10 * np.log10(bands + 1e-12)
+                loud = 10 * np.log10(power.sum() + 1e-12)
+                loud_max = max(loud, loud_max - 6 * dt)       # loudest lately (falls 6 dB a second)
+                gate = float(np.clip((loud - (loud_max - 40)) / 10, 0, 1)) if loud > -95 else 0.0
+                bl = 10 * np.log10(power[bass_ix].sum() + 1e-12) if len(bass_ix) else -120
+                if gate < 0.3:
+                    warm = False                  # paused / silent: start fresh when music returns
+                    heard = 0
+                elif not warm:
+                    heard += 1
+                    if heard >= 6:                # ~0.1 s of sound: the window is full of music
+                        mean, fast, var = L.copy(), L.copy(), np.full(VIZ_BANDS, 36.0)
+                        bass_avg = bl
+                        warm = True
+
+                a_slow = 1 - np.exp(-dt / 2.0)
+                a_var = 1 - np.exp(-dt / 3.0)
+                a_fast = 1 - np.exp(-dt / 0.15)
+                z = (L - mean) / np.sqrt(np.maximum(var, 6.0))          # how unusual this moment is
+                onset = np.clip((L - fast) / 6.0, 0, 1)                 # a sudden rise
+                level = np.clip(0.30 + 0.30 * z + 0.45 * onset, 0, 1)
+                hit = float(np.clip((bl - bass_avg - 3.0) / 6.0, 0, 1))
+                if warm:
+                    mean += (L - mean) * a_slow
+                    var += ((L - mean) ** 2 - var) * a_var
+                    fast += (L - fast) * a_fast
+                    bass_avg += (bl - bass_avg) * (1 - np.exp(-dt / 0.25))
                 else:
-                    buf = buf * 0.5        # silence: nothing arrives, so fade out
-                spec = np.abs(np.fft.rfft(buf * win))
-                bands = np.array([spec[ix].max() for ix in idx])
-                bands *= np.linspace(1.0, 3.0, VIZ_BANDS)        # lift the treble a little
-                peak = max(peak * 0.995, float(bands.max()), 1e-3)
-                lv = np.clip(np.sqrt(bands / peak), 0, 1)
-                smooth = lv if smooth is None else np.maximum(lv, smooth * 0.82)
-                pkt = b"VZ" + bytes((smooth * 255).astype(np.uint8))
+                    level[:] = 0
+                    hit = 0.0
+                # bass hits: low end jumps well above its last quarter second
+                kick = max(hit, kick * float(np.exp(-dt / 0.12)))
+
+                # silence (or nearly): everything down
+                level *= gate
+                k = kick * gate
+
+                pkt = b"V2" + bytes((level * 255).astype(np.uint8)) + bytes([int(k * 255)])
                 now = time.time()
                 with lock:
                     targets = [ip for ip, seen in viz_clients.items() if now - seen < 10]
@@ -946,9 +1074,9 @@ def viz_thread():
                         sock.sendto(pkt, (ip, VIZ_PORT))
                     except OSError:
                         pass
-                if now - started > 30 and not targets:
+                if not targets:
                     time.sleep(0.2)
-                time.sleep(max(0.0, 1 / 30 - (time.time() - t0)))
+                time.sleep(max(0.0, 1 / VIZ_HZ - (time.time() - t0)))
         except Exception as e:
             print("visualizer restart:", e)
         finally:
@@ -1248,6 +1376,8 @@ class Handler(BaseHTTPRequestHandler):
         elif p == "/api/lyrics":
             with lock:
                 body = lyrics["blob"].get(prof, b"")
+            if body and q.get("z", ["0"])[0] == "1":
+                body = packed(body)
             self._send(200 if body else 404, body or b"none", "application/octet-stream")
         elif p == "/api/vol":
             try:
@@ -1259,6 +1389,8 @@ class Handler(BaseHTTPRequestHandler):
         elif p == "/api/text":
             with lock:
                 body = media[prof]["text"]
+            if body and q.get("z", ["0"])[0] == "1":
+                body = packed(body)
             self._send(200 if body else 404, body or b"none", "application/octet-stream")
         elif p == "/api/art":
             with lock:

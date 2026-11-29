@@ -245,6 +245,28 @@ static void push(const uint16_t *src, int stride, int x, int y, int w, int h) {
   spi_device_release_bus(dev);
 }
 
+// Diagnostic: ask the screen for its ID and status (single-wire read). Prints the raw bytes.
+static void readDiag() {
+  const uint8_t ops[2] = {0x03, 0x0B};
+  const uint8_t regs[3] = {0x04, 0x09, 0x0A};
+  for (uint8_t op : ops) {
+    for (uint8_t reg : regs) {
+      spi_transaction_ext_t t;
+      memset(&t, 0, sizeof(t));
+      t.base.flags = SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR | SPI_TRANS_VARIABLE_DUMMY | SPI_TRANS_USE_RXDATA;
+      t.base.cmd = op;
+      t.base.addr = (uint32_t)reg << 8;
+      t.command_bits = 8;
+      t.address_bits = 24;
+      t.dummy_bits = (op == 0x0B) ? 8 : 0;
+      t.base.rxlength = 32;
+      esp_err_t e = spi_device_polling_transmit(dev, (spi_transaction_t *)&t);
+      Serial.printf("diag: lcd read op %02X reg %02X -> err %d, %02X %02X %02X %02X\n", op, reg, e,
+                    t.base.rx_data[0], t.base.rx_data[1], t.base.rx_data[2], t.base.rx_data[3]);
+    }
+  }
+}
+
 }  // namespace lcd
 
 // =====================================================================
@@ -261,6 +283,17 @@ static bool i2cBegin() {
   cfg.glitch_ignore_cnt = 7;
   cfg.flags.enable_internal_pullup = true;
   return i2c_new_master_bus(&cfg, &i2cBus) == ESP_OK;
+}
+
+// Diagnostic: list every chip that answers on the I2C bus (touch should be 0x55, speaker chip 0x18)
+static void i2cScan() {
+  if (!i2cBus) { Serial.println("diag: no I2C bus"); return; }
+  Serial.print("diag: I2C devices:");
+  int n = 0;
+  for (int a = 0x08; a < 0x78; a++) {
+    if (i2c_master_probe(i2cBus, a, 20) == ESP_OK) { Serial.printf(" 0x%02X", a); n++; }
+  }
+  Serial.println(n ? "" : " none");
 }
 
 // =====================================================================

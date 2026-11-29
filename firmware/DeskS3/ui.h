@@ -202,6 +202,8 @@ struct UiState {
   uint32_t artGen = 0;           // goes up every time the cover changes
   uint32_t artOldGen = 0;        // artGen of the cover in artOld (for the slide)
   int vizSens = 1;               // visualizer feel: 0 calm, 1 normal, 2 wild
+  uint32_t lightRGB = 0xFFFFFF;  // the cover's strongest colour (for the RGB light)
+  int lightMode = 0;             // RGB light: 0 album colour, 1 same as the ring
   int fps = 0;                   // last measured frame rate (Settings > About)
   bool idleOn = false;           // idle clock setting
   float idleP = 0;               // 0 Now Playing .. 1 idle clock
@@ -1188,7 +1190,7 @@ static void renderMap(Canvas &c, const UiState &s) {
 enum SetRow { SR_LOCATION, SR_UNITS, SR_24H, SR_LANG,
               SR_INVERT, SR_ANIM, SR_FLIP, SR_DIM, SR_DIMMIN, SR_NIGHT, SR_NSTART, SR_NEND, SR_IDLE,
               SR_RING, SR_SENS, SR_UPNEXT, SR_TERM,
-              SR_GLOW, SR_CHIRP, SR_FIRMWARE, SR_APP, SR_STATUS, SR_WIFI, SR_COUNT,
+              SR_GLOW, SR_LIGHTC, SR_CHIRP, SR_FIRMWARE, SR_APP, SR_STATUS, SR_WIFI, SR_COUNT,
               SR_ABRI };   // (no light sensor on this board, so no Auto-Brightness row)
 struct SetGroup { const char *title; int first, count; };
 static const SetGroup SET_GROUPS[] = {
@@ -1196,7 +1198,7 @@ static const SetGroup SET_GROUPS[] = {
   {"GENERAL", SR_LANG, 1},
   {"DISPLAY", SR_INVERT, 9},
   {"NOW PLAYING", SR_RING, 4},
-  {"SOUND & LIGHT", SR_GLOW, 2},
+  {"SOUND & LIGHT", SR_GLOW, 3},
   {"ABOUT", SR_FIRMWARE, 4},
 };
 #define SET_NGROUPS 6
@@ -1280,7 +1282,8 @@ static void drawSetRow(Canvas &c, const UiState &s, int row, int y) {
     case SR_FIRMWARE: label = "Software"; break;
     case SR_APP: label = "PC app"; break;
     case SR_WIFI: label = "Wi-Fi"; break;
-    case SR_GLOW: label = "Album color light"; break;
+    case SR_GLOW: label = "RGB light"; break;
+    case SR_LIGHTC: label = "Light color"; break;
     case SR_CHIRP: label = s.chirpVol ? "Tap sound" : "Tap sound (off)"; break;
     case SR_DIM: label = "Dim when idle"; break;
     case SR_DIMMIN: sprintf(buf, "Dim after %d min", s.dimMin); label = buf; break;
@@ -1309,6 +1312,11 @@ static void drawSetRow(Canvas &c, const UiState &s, int row, int y) {
     case SR_FLIP: drawToggle(c, SET_TOGGLE_X, y + 6, s.flipped); break;
     case SR_ABRI: drawToggle(c, SET_TOGGLE_X, y + 6, s.autoBri); break;
     case SR_GLOW: drawToggle(c, SET_TOGGLE_X, y + 6, s.glow); break;
+    case SR_LIGHTC: {
+      c.textRight(428, ty, s.lightMode ? "Match ring" : "Album", F_BODY, C_APPLE_GREY2);
+      drawChevron(c, 446, y + SET_ROW_H / 2, false, rgb(99, 99, 102));
+      break;
+    }
     case SR_CHIRP: drawSlider(c, y, s.chirpVol); break;
     case SR_DIM: drawToggle(c, SET_TOGGLE_X, y + 6, s.dimOn); break;
     case SR_DIMMIN: drawSlider(c, y, (s.dimMin - 1) * 100 / 59); break;
@@ -1388,7 +1396,7 @@ static uint32_t settingsSig(const UiState &s) {
   mixs(s.locName); mixv(s.fw); mixv(s.fwLatest); mixv(s.appVer); mixv(s.fwReady); mixs(s.ssid);
   mixv(s.invert); mixv(s.anim); mixv(s.flipped); mixv(s.otaProgress); mixv(s.dimOn); mixv(s.dimMin);
   mixv(s.nightOn); mixv(s.nightStart); mixv(s.nightEnd); mixv(s.ringColor); mixv(s.upNextOn);
-  mixv(s.term); mixv(s.idleOn); mixv(s.vizSens); mixv(ringColorOf(s));
+  mixv(s.term); mixv(s.idleOn); mixv(s.vizSens); mixv(s.lightMode); mixv(ringColorOf(s));
   return h;
 }
 

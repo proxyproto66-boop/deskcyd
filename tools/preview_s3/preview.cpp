@@ -1,6 +1,7 @@
 // Draws every page into PPM pictures on a PC, using the real layout code (ui.h).
 // Built and run by the GitHub build; the pictures end up on the website under preview/.
 #include "ui.h"
+#include <math.h>
 #include <stdio.h>
 
 static void save(Canvas &c, const char *n) {
@@ -30,11 +31,53 @@ int main() {
   c.setArea(0, 0, 480, 320);
 
   s.active = true; s.playing = true; s.posMs = 83000; s.durMs = 200000; s.bg = rgb(48, 30, 40);
-  mk(s.t1, "Blinding Lights", F_TITLE, 0xFFFF, s.bg, 32);
-  mk(s.ar, "The Weeknd", F_BODY, C_GREY_TEXT, s.bg, 27);
-  mk(s.al, "After Hours", F_SMALL, C_DIM_TEXT, s.bg, 24);
+  mk(s.t1, "Blinding Lights", F_TITLE, 0xFFFF, s.bg, 30);
+  mk(s.ar, "The Weeknd", F_BODY, C_GREY_TEXT, s.bg, 24);
+  mk(s.al, "After Hours", F_SMALL, C_DIM_TEXT, s.bg, 20);
   s.liked = 1; s.spotify = true; s.fw = 19; s.fwLatest = 19; s.fwReady = true;
+  s.shuf = 1; s.rep = 0; s.lyrAvail = true; strcpy(s.upNext, "Save Your Tears - The Weeknd");
+  // a made-up cover: diagonal colour bands
+  static uint16_t art[ART_S * ART_S];
+  for (int y = 0; y < ART_S; y++) for (int x = 0; x < ART_S; x++)
+    art[y * ART_S + x] = ((x + y) / 20) % 2 ? rgb(200, 60, 90) : rgb(60, 30, 70);
+  s.art = art; s.artValid = true;
+  // fake visualizer levels
+  s.vizLive = true;
+  for (int k = 0; k < VIZ_BANDS; k++) s.ring[k] = 0.15f + 0.8f * (1 - k / 36.0f) * (0.6f + 0.4f * sinf(k * 1.3f));
   renderScreen(c, s); save(c, "nowplaying.ppm");
+
+  // lyrics view (made-up lines drawn as 4-bit pictures)
+  static uint8_t lyr[60000];
+  const char *lines[] = {"First made-up line", "Second line of words", "The current line", "One after that", "And another one", "Last line here"};
+  int lo = 0, ly = 0;
+  for (int i = 0; i < 6; i++) {
+    Canvas t; t.alloc(LYR_W * 26); t.setArea(0, 0, LYR_W, 26); t.fillRect(0, 0, LYR_W, 26, 0);
+    t.text(0, 4, lines[i], F_BODYB, 0xFFFF);
+    s.lyrT[i] = 70000 + i * 6000; s.lyrH[i] = 26; s.lyrOff[i] = lo; s.lyrY[i] = ly; ly += 32;
+    for (int p = 0; p < LYR_W * 26; p += 2) {
+      uint8_t a = (t.buf[p] >> 1) & 15, b = (t.buf[p + 1] >> 1) & 15;
+      lyr[lo++] = (a << 4) | b;
+    }
+  }
+  s.lyrData = lyr; s.lyrCount = 6; s.lyrW = LYR_W; s.lyrCur = 2; s.lyrScroll = s.lyrY[2];
+  s.lyrOn = true; s.lyrP = 1;
+  renderScreen(c, s); save(c, "lyrics.ppm");
+  s.lyrOn = false; s.lyrP = 0;
+
+  // the fish
+  s.fishP = 1; s.fishOn = true;
+  fish::project(0.9f, 30, 0.7f);
+  renderScreen(c, s); save(c, "fish.ppm");
+  s.fishP = 0; s.fishOn = false;
+
+  // terminal mode (before the green filter the firmware adds)
+  s.term = true;
+  renderScreen(c, s); save(c, "terminal-raw.ppm");
+  s.term = false;
+
+  s.splash = 0.8f;
+  renderScreen(c, s); save(c, "splash.ppm");
+  s.splash = -1;
 
   // map: Friday Nov 27 2026, 4:30 PM in Worcester (21:30 UTC)
   s.page = 1; s.timeValid = true; s.utc = 1795815000; s.tzoff = -5 * 3600;

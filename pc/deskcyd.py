@@ -47,6 +47,12 @@ from winsdk.windows.media.control import (
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
 )
 from winsdk.windows.storage.streams import Buffer, DataReader, InputStreamOptions
+try:
+    from winsdk.windows.media import MediaPlaybackAutoRepeatMode
+except Exception:   # older winsdk: repeat button falls back to Spotify
+    MediaPlaybackAutoRepeatMode = None
+import re
+import struct
 
 # ---------------- settings ----------------
 HTTP_PORT = 8765          # port the CYD talks to
@@ -56,8 +62,15 @@ SPOTIFY_REDIRECT_PORT = 8766
 # scrolling line, art corner radius, and (font size, line height) for title / artist / album.
 PROFILES = {
     "cyd": {"art": 140, "tw": 140, "scroll": 480, "radius": 6, "t": (19, 24), "a": (15, 20), "al": (13, 18)},
-    "s3": {"art": 196, "tw": 226, "scroll": 640, "radius": 8, "t": (25, 32), "a": (20, 27), "al": (17, 24)},
+    "s3": {"art": 140, "tw": 200, "scroll": 600, "radius": 0, "t": (24, 30), "a": (17, 24), "al": (14, 20)},
+    # same screen in terminal mode: pixel font, green on black
+    "s3t": {"art": 140, "tw": 200, "scroll": 600, "radius": 0, "t": (30, 30), "a": (22, 24), "al": (19, 20), "term": True},
 }
+TERM_BG = (3, 17, 10)          # terminal mode background (must match the firmware)
+TERM_FG = (93, 255, 150)
+LYR_W = 228                    # lyrics column width on the 3.5" screen
+VIZ_PORT = 47801               # UDP port the screen listens on for visualizer levels
+VIZ_BANDS = 36
 # Firmware file for each kind of screen (the CYD stays on its last version)
 DEVICES = {"cyd": "DeskCYD-app.bin", "s3": "DeskS3-app.bin"}
 POLL_SECONDS = 0.4
@@ -70,7 +83,10 @@ state = {
     "active": False, "playing": False, "pos_ms": 0, "dur_ms": 0,
     "bg": 0x18E3, "tid": "", "aid": "", "liked": -1, "sp": False,
     "app": APP_VERSION, "fwl": 0, "fwr": False,
+    "lid": "", "fish": 0, "shuf": -1, "rep": -1, "vol": -1, "next": "",
 }
+lyrics = {"key": "", "id": "", "blob": {}}     # synced lyrics for the current song, per screen profile
+viz_clients = {}                                # screen IP -> last time it asked for /api/now
 media = {p: {"art": b"", "text": b"", "aid": "", "tid": ""} for p in PROFILES}   # per screen size
 app_latest = 0            # newest PC app on the website
 fw_info = {d: {"latest": 0, "have": 0} for d in DEVICES}   # firmware per kind of screen
@@ -179,11 +195,21 @@ def win_font(name, size):
     return _font_cache[key]
 
 
-def font_for_char(ch, size, bold):
-    """Figtree for Latin text, Windows fonts for everything else (any language)."""
+def vt323(size):
+    key = ("vt", size)
+    if key not in _font_cache:
+        try:
+            _font_cache[key] = ImageFont.truetype(resource("VT323.ttf"), size)
+        except Exception:
+            _font_cache[key] = win_font("consola.ttf|cour.ttf", size)
+    return _font_cache[key]
+
+
+def font_for_char(ch, size, bold, term=False):
+    """Figtree for Latin text (or the pixel font in terminal mode), Windows fonts for everything else."""
     o = ord(ch)
     if o < 0x250 or 0x2000 <= o <= 0x206F or 0x20A0 <= o <= 0x20CF:
-        return figtree(size, 700 if bold else 500)
+        return vt323(size) if term else figtree(size, 700 if bold else 500)
     if 0xAC00 <= o <= 0xD7AF or 0x1100 <= o <= 0x11FF or 0x3130 <= o <= 0x318F:
         return win_font("malgunbd.ttf|malgun.ttf" if bold else "malgun.ttf", size)
     if 0x3040 <= o <= 0x30FF:
@@ -195,11 +221,11 @@ def font_for_char(ch, size, bold):
     return win_font("segoeuib.ttf|segoeui.ttf" if bold else "segoeui.ttf", size)
 
 
-def runs(text, size, bold):
+def runs(text, size, bold, term=False):
     """Split text into pieces that share a font."""
     out = []
     for ch in text:
-        f = font_for_char(ch, size, bold)
+        f = font_for_char(ch, size, bold, term)
         if out and out[-1][1] is f:
             out[-1][0] += ch
         else:
@@ -207,13 +233,13 @@ def runs(text, size, bold):
     return out
 
 
-def text_width(text, size, bold):
-    return sum(f.getlength(t) for t, f in runs(text, size, bold))
+def text_width(text, size, bold, term=False):
+    return sum(f.getlength(t) for t, f in runs(text, size, bold, term))
 
 
-def draw_text(img, x, y_center, text, size, bold, color):
+def draw_text(img, x, y_center, text, size, bold, color, term=False):
     d = ImageDraw.Draw(img)
-    for t, f in runs(text, size, bold):
+    for t, f in runs(text, size, bold, term):
         try:
             d.text((x, y_center), t, font=f, fill=color, anchor="lm", embedded_color=True)
         except Exception:
@@ -222,44 +248,44 @@ def draw_text(img, x, y_center, text, size, bold, color):
     return x
 
 
-def ellipsize(text, width, size, bold):
-    if text_width(text, size, bold) <= width:
+def ellipsize(text, width, size, bold, term=False):
+    if text_width(text, size, bold, term) <= width:
         return text
-    while text and text_width(text + "…", size, bold) > width:
+    while text and text_width(text + "…", size, bold, term) > width:
         text = text[:-1]
     return text.rstrip() + "…"
 
 
-def line_image(text, size, bold, color, bg_rgb, h, allow_scroll, tw, smax):
+def line_image(text, size, bold, color, bg_rgb, h, allow_scroll, tw, smax, term=False):
     """Returns (w, h, scroll, raw565). Static lines are tw wide; long ones scroll."""
-    w_needed = text_width(text, size, bold)
+    w_needed = text_width(text, size, bold, term)
     if w_needed <= tw or not allow_scroll:
-        text = ellipsize(text, tw, size, bold)
+        text = ellipsize(text, tw, size, bold, term)
         img = Image.new("RGB", (tw, h), bg_rgb)
-        draw_text(img, 0, h / 2, text, size, bold, color)
+        draw_text(img, 0, h / 2, text, size, bold, color, term)
         return tw, h, False, to_raw565(img)
     gap = 48
     w = int(w_needed) + gap
     if w > smax:
-        text = ellipsize(text, smax - gap, size, bold)
-        w = int(text_width(text, size, bold)) + gap
+        text = ellipsize(text, smax - gap, size, bold, term)
+        w = int(text_width(text, size, bold, term)) + gap
     img = Image.new("RGB", (w, h), bg_rgb)
-    draw_text(img, 0, h / 2, text, size, bold, color)
+    draw_text(img, 0, h / 2, text, size, bold, color, term)
     return w, h, True, to_raw565(img)
 
 
-def wrap_two(text, size, bold, tw):
+def wrap_two(text, size, bold, tw, term=False):
     """First line that fits, and the rest."""
-    if text_width(text, size, bold) <= tw:
+    if text_width(text, size, bold, term) <= tw:
         return text, ""
     words = text.split(" ")
     line = ""
     for i, wd in enumerate(words):
         test = (line + " " + wd).strip()
-        if text_width(test, size, bold) > tw:
+        if text_width(test, size, bold, term) > tw:
             if not line:   # one long word (or no spaces, e.g. Japanese): break by characters
                 cut = len(wd)
-                while cut > 1 and text_width(wd[:cut], size, bold) > tw:
+                while cut > 1 and text_width(wd[:cut], size, bold, term) > tw:
                     cut -= 1
                 return wd[:cut], (wd[cut:] + " " + " ".join(words[i + 1:])).strip()
             return line, " ".join(words[i:])
@@ -271,15 +297,22 @@ def build_text_blob(title, artist, album, bg_rgb, prof):
     P = PROFILES[prof]
     tw, sm = P["tw"], P["scroll"]
     (ts, th), (as_, ah), (ls, lh) = P["t"], P["a"], P["al"]
+    term = bool(P.get("term"))
+    if term:   # green phosphor text on the terminal background
+        bg_rgb = TERM_BG
+        mixc = lambda k: tuple(int(TERM_BG[i] + (TERM_FG[i] - TERM_BG[i]) * k) for i in range(3))
+        c1, c2, c3 = TERM_FG, mixc(0.72), mixc(0.5)
+    else:
+        c1, c2, c3 = (255, 255, 255), (179, 179, 179), (138, 138, 138)
     title = title or "Unknown title"
-    l1, rest = wrap_two(title, ts, True, tw)
-    parts = [line_image(l1, ts, True, (255, 255, 255), bg_rgb, th, False, tw, sm)]
+    l1, rest = wrap_two(title, ts, True, tw, term)
+    parts = [line_image(l1, ts, True, c1, bg_rgb, th, False, tw, sm, term)]
     if rest:
-        parts.append(line_image(rest, ts, True, (255, 255, 255), bg_rgb, th, True, tw, sm))
+        parts.append(line_image(rest, ts, True, c1, bg_rgb, th, True, tw, sm, term))
     else:
         parts.append((0, 0, False, b""))
-    parts.append(line_image(artist or "", as_, False, (179, 179, 179), bg_rgb, ah, True, tw, sm))
-    parts.append(line_image(album or "", ls, False, (138, 138, 138), bg_rgb, lh, False, tw, sm))
+    parts.append(line_image(artist or "", as_, False, c2, bg_rgb, ah, True, tw, sm, term))
+    parts.append(line_image(album or "", ls, False, c3, bg_rgb, lh, False, tw, sm, term))
     out = bytearray()
     for w, h, scroll, raw in parts:
         out += bytes([w & 255, w >> 8, h & 255, h >> 8, 1 if scroll else 0, 0])
@@ -371,7 +404,7 @@ async def poll_once():
             art_bytes = b""
             if img is not None:
                 a = img.resize((P["art"], P["art"]), Image.LANCZOS)
-                art_bytes = to_raw565(round_corners(a, new_bg, P["radius"]))
+                art_bytes = to_raw565(round_corners(a, new_bg, P["radius"]) if P["radius"] else a)
             blob = build_text_blob(title, artist, album, new_bg, prof)
             built[prof] = {"art": art_bytes, "text": blob,
                            "aid": hashlib.md5(art_bytes).hexdigest()[:8] if art_bytes else "",
@@ -397,8 +430,24 @@ async def poll_once():
     except Exception:
         pass
 
+    shuf = rep = -1
+    try:
+        if info.is_shuffle_active is not None:
+            shuf = 1 if info.is_shuffle_active else 0
+        if info.auto_repeat_mode is not None:
+            rep = int(info.auto_repeat_mode)          # 0 off, 1 one song, 2 all
+    except Exception:
+        pass
+    fish = 1 if re.search(r"funky\s*town", title, re.I) else 0
     with lock:
-        state.update(active=True, playing=playing, pos_ms=int(pos * 1000), dur_ms=int(dur * 1000))
+        state.update(active=True, playing=playing, pos_ms=int(pos * 1000), dur_ms=int(dur * 1000),
+                     shuf=shuf, rep=rep, fish=fish)
+    if song_changed:
+        with lock:
+            state["lid"] = ""
+            state["next"] = ""
+        threading.Thread(target=lyrics_fetch, args=(key, title, artist, album, dur), daemon=True).start()
+        threading.Thread(target=up_next_refresh, daemon=True).start()
 
 
 async def media_main():
@@ -431,6 +480,34 @@ async def do_command(cmd):
         await s.try_skip_next_async()
     elif cmd == "prev":
         await s.try_skip_previous_async()
+    elif cmd == "shuffle":
+        info = s.get_playback_info()
+        want = not bool(info.is_shuffle_active)
+        ok = False
+        try:
+            ok = await s.try_change_shuffle_active_async(want)
+        except Exception:
+            ok = False
+        if not ok and spotify.connected():
+            ok = spotify.api("PUT", "/me/player/shuffle", {"state": "true" if want else "false"})[1] in (200, 202, 204)
+        if ok:
+            with lock:
+                state["shuf"] = 1 if want else 0
+    elif cmd == "repeat":
+        info = s.get_playback_info()
+        cur = int(info.auto_repeat_mode) if info.auto_repeat_mode is not None else 0
+        nxt = {0: 2, 2: 1, 1: 0}.get(cur, 0)       # off -> all -> one song -> off
+        ok = False
+        if MediaPlaybackAutoRepeatMode is not None:
+            try:
+                ok = await s.try_change_auto_repeat_mode_async(MediaPlaybackAutoRepeatMode(nxt))
+            except Exception:
+                ok = False
+        if not ok and spotify.connected():
+            ok = spotify.api("PUT", "/me/player/repeat", {"state": {0: "off", 1: "track", 2: "context"}[nxt]})[1] in (200, 202, 204)
+        if ok:
+            with lock:
+                state["rep"] = nxt
     else:
         return False
     await asyncio.sleep(0.15)
@@ -690,6 +767,241 @@ def spotify_refresh_track():
         state["liked"] = -1 if liked is None else (1 if liked else 0)
 
 
+def ascii_fold(text):
+    return unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode()
+
+
+def up_next_refresh():
+    """The next song in the Spotify queue (needs the Spotify connection)."""
+    if not spotify.connected():
+        return
+    time.sleep(1.0)
+    data, code = spotify.api("GET", "/me/player/queue")
+    nxt = ""
+    try:
+        q = (data or {}).get("queue") or []
+        if q:
+            it = q[0]
+            artists = ", ".join(a.get("name", "") for a in it.get("artists", []) if a)
+            nxt = ascii_fold(f"{it.get('name', '')} - {artists}" if artists else it.get("name", ""))[:70]
+    except Exception:
+        nxt = ""
+    with lock:
+        state["next"] = nxt
+
+
+# =====================================================================
+# Lyrics (LRCLIB: free, synced lyrics) - sent to the screen as little pictures, one per line
+# =====================================================================
+LRC_LINE = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\](.*)")
+
+
+def lrclib(title, artist, album, dur):
+    ua = {"User-Agent": "DeskCYD (https://github.com/proxyproto66-boop/deskcyd)"}
+    tries = [("https://lrclib.net/api/get?" + urllib.parse.urlencode(
+        {"track_name": title, "artist_name": artist, "album_name": album, "duration": int(round(dur))}), False)]
+    tries.append(("https://lrclib.net/api/search?" + urllib.parse.urlencode(
+        {"track_name": title, "artist_name": artist}), True))
+    for url, is_search in tries:
+        try:
+            req = urllib.request.Request(url, headers=ua)
+            with urllib.request.urlopen(req, timeout=10) as r:
+                data = json.loads(r.read())
+        except Exception:
+            continue
+        items = data if is_search else [data]
+        for it in items or []:
+            if not it:
+                continue
+            if it.get("instrumental"):
+                return []
+            synced = it.get("syncedLyrics")
+            if synced and (not is_search or not dur or abs((it.get("duration") or dur) - dur) < 8):
+                return synced
+    return None
+
+
+def parse_lrc(text):
+    out = []
+    for raw in text.splitlines():
+        m = LRC_LINE.match(raw.strip())
+        if not m:
+            continue
+        t = int(m.group(1)) * 60000 + int(float(m.group(2)) * 1000)
+        line = m.group(3).strip()
+        if line:
+            out.append((t, line))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def lyrics_blob(lines, term):
+    """Every lyric line as a 4-bit (16 grey levels) picture: the screen colours and fades them."""
+    size, row_h = (24, 26) if term else (18, 26)
+    entries = []
+    for t, line in lines:
+        rows, rest = [], line
+        while rest and len(rows) < 3:
+            a, rest = wrap_two(rest, size, True, LYR_W - 4, term)
+            rows.append(a)
+        if rest:
+            rows[-1] = ellipsize(rows[-1] + " " + rest, LYR_W - 4, size, True, term)
+        img = Image.new("L", (LYR_W, row_h * len(rows)), 0)
+        for i, r in enumerate(rows):
+            draw_text(img, 0, row_h * i + row_h / 2, r, size, True, 255, term)
+        entries.append((t, img))
+    out = bytearray(b"LYR1" + struct.pack("<HH", len(entries), LYR_W))
+    for t, img in entries:
+        out += struct.pack("<IH", t, img.height)
+        px = img.tobytes()
+        packed = bytearray((len(px) + 1) // 2)
+        for i in range(0, len(px) - 1, 2):
+            packed[i // 2] = (px[i] & 0xF0) | (px[i + 1] >> 4)
+        if len(px) % 2:
+            packed[-1] = px[-1] & 0xF0
+        out += packed
+    return bytes(out)
+
+
+def lyrics_fetch(key, title, artist, album, dur):
+    try:
+        text = lrclib(title, artist, album, dur) if title else None
+    except Exception as e:
+        print("lyrics error:", e)
+        text = None
+    lines = parse_lrc(text) if text else []
+    blobs = {}
+    lid = ""
+    if lines:
+        blobs = {"s3": lyrics_blob(lines, False), "s3t": lyrics_blob(lines, True)}
+        lid = hashlib.md5(("\n".join(f"{t}|{l}" for t, l in lines)).encode()).hexdigest()[:8]
+    with lock:
+        if current_key != key:      # the song changed again meanwhile
+            return
+        lyrics.update(key=key, id=lid, blob=blobs)
+        state["lid"] = lid
+    print("lyrics:", f"{len(lines)} lines" if lines else "none", "for", title)
+
+
+# =====================================================================
+# Visualizer: what the PC is playing -> 36 bar levels -> the screen, 30 times a second (UDP)
+# =====================================================================
+def viz_thread():
+    try:
+        import numpy as np
+        import pyaudiowpatch as pyaudio
+    except Exception as e:
+        print("visualizer off (audio capture not available):", e)
+        return
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    N = 2048
+    peak = 1e-3
+    smooth = None
+    while True:
+        p = stream = None
+        try:
+            p = pyaudio.PyAudio()
+            wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
+            spk = p.get_device_info_by_index(wasapi["defaultOutputDevice"])
+            if not spk.get("isLoopbackDevice"):
+                for lb in p.get_loopback_device_info_generator():
+                    if spk["name"] in lb["name"]:
+                        spk = lb
+                        break
+            rate = int(spk["defaultSampleRate"])
+            ch = max(1, int(spk["maxInputChannels"]))
+            stream = p.open(format=pyaudio.paFloat32, channels=ch, rate=rate, input=True,
+                            input_device_index=spk["index"], frames_per_buffer=1024)
+            freqs = np.fft.rfftfreq(N, 1 / rate)
+            edges = np.geomspace(45, min(15000, rate / 2 - 100), VIZ_BANDS + 1)
+            idx = [np.where((freqs >= edges[i]) & (freqs < edges[i + 1]))[0] for i in range(VIZ_BANDS)]
+            idx = [ix if len(ix) else np.array([int(np.argmin(abs(freqs - edges[i])))]) for i, ix in enumerate(idx)]
+            win = np.hanning(N).astype(np.float32)
+            buf = np.zeros(N, dtype=np.float32)
+            started = time.time()
+            print("visualizer listening on:", spk["name"])
+            while True:
+                t0 = time.time()
+                avail = stream.get_read_available()
+                if avail > 0:
+                    raw = stream.read(avail, exception_on_overflow=False)
+                    x = np.frombuffer(raw, dtype=np.float32)
+                    if ch > 1:
+                        x = x[: len(x) // ch * ch].reshape(-1, ch).mean(axis=1)
+                    buf = np.concatenate([buf, x])[-N:]
+                else:
+                    buf = buf * 0.5        # silence: nothing arrives, so fade out
+                spec = np.abs(np.fft.rfft(buf * win))
+                bands = np.array([spec[ix].max() for ix in idx])
+                bands *= np.linspace(1.0, 3.0, VIZ_BANDS)        # lift the treble a little
+                peak = max(peak * 0.995, float(bands.max()), 1e-3)
+                lv = np.clip(np.sqrt(bands / peak), 0, 1)
+                smooth = lv if smooth is None else np.maximum(lv, smooth * 0.82)
+                pkt = b"VZ" + bytes((smooth * 255).astype(np.uint8))
+                now = time.time()
+                with lock:
+                    targets = [ip for ip, seen in viz_clients.items() if now - seen < 10]
+                for ip in targets:
+                    try:
+                        sock.sendto(pkt, (ip, VIZ_PORT))
+                    except OSError:
+                        pass
+                if now - started > 30 and not targets:
+                    time.sleep(0.2)
+                time.sleep(max(0.0, 1 / 30 - (time.time() - t0)))
+        except Exception as e:
+            print("visualizer restart:", e)
+        finally:
+            try:
+                if stream:
+                    stream.close()
+                if p:
+                    p.terminate()
+            except Exception:
+                pass
+        time.sleep(3)
+
+
+# =====================================================================
+# PC volume (drag along the right edge of the screen)
+# =====================================================================
+def _volume_iface():
+    from comtypes import CoInitialize
+    CoInitialize()
+    from pycaw.pycaw import AudioUtilities
+    dev = AudioUtilities.GetSpeakers()
+    ev = getattr(dev, "EndpointVolume", None)
+    if ev is not None:
+        return ev
+    from ctypes import POINTER, cast
+    from comtypes import CLSCTX_ALL
+    from pycaw.pycaw import IAudioEndpointVolume
+    iface = dev.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+    return cast(iface, POINTER(IAudioEndpointVolume))
+
+
+def set_volume(v):
+    try:
+        _volume_iface().SetMasterVolumeLevelScalar(max(0.0, min(1.0, v / 100.0)), None)
+        with lock:
+            state["vol"] = int(v)
+        return True
+    except Exception as e:
+        print("volume error:", e)
+        return False
+
+
+def volume_thread():
+    while True:
+        try:
+            v = int(round(_volume_iface().GetMasterVolumeLevelScalar() * 100))
+            with lock:
+                state["vol"] = v
+        except Exception:
+            pass
+        time.sleep(2)
+
+
 # =====================================================================
 # Updates (firmware for the CYD + this app)
 # =====================================================================
@@ -916,6 +1228,9 @@ class Handler(BaseHTTPRequestHandler):
             dev = "cyd"
         if p == "/api/now":
             now = time.time()
+            if dev == "s3":
+                with lock:
+                    viz_clients[self.client_address[0]] = now
             tzoff = int(datetime.now().astimezone().utcoffset().total_seconds())
             with lock:
                 st = dict(state)
@@ -930,6 +1245,17 @@ class Handler(BaseHTTPRequestHandler):
             st["pos"] = st["pos_ms"] // 1000
             st["dur"] = st["dur_ms"] // 1000
             self._json(st)
+        elif p == "/api/lyrics":
+            with lock:
+                body = lyrics["blob"].get(prof, b"")
+            self._send(200 if body else 404, body or b"none", "application/octet-stream")
+        elif p == "/api/vol":
+            try:
+                v = int(q.get("v", ["-1"])[0])
+            except ValueError:
+                v = -1
+            ok = 0 <= v <= 100 and set_volume(v)
+            self._send(200 if ok else 400, b"ok" if ok else b"fail", "text/plain")
         elif p == "/api/text":
             with lock:
                 body = media[prof]["text"]
@@ -1210,6 +1536,8 @@ def main():
     threading.Thread(target=beacon_thread, daemon=True).start()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(target=update_thread, daemon=True).start()
+    threading.Thread(target=viz_thread, daemon=True).start()
+    threading.Thread(target=volume_thread, daemon=True).start()
     if spotify.connected():
         with lock:
             state["sp"] = True

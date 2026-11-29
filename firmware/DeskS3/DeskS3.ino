@@ -94,6 +94,16 @@ uint32_t termT0 = 0, lastActivity = 0;
 float coverVel = 0, fishSpin = 0, blLevel = 255;
 bool dimmed = false, swallowTouch = false;
 uint32_t shrepOverrideUntil = 0;
+// visualizer: latest levels from the PC; the drawn ones (ui.ring) glide toward them
+float vizTarget[VIZ_BANDS], ringVel[VIZ_BANDS], vizKick = 0, kickVel = 0;
+// packed downloads (title pictures, lyrics) land here first
+#define ZBUF 200000
+#define RAW_BUF 131072
+uint8_t *zBuf = nullptr, *rawBuf = nullptr;
+uint32_t fastPollUntil = 0, lyrRetryAt = 0;
+// speed readout (Serial log every 5 s)
+uint32_t perfFrames = 0, perfDrawUs = 0, perfAt = 0;
+void runCmd(const char *cmd);
 const char *profileName() { return ui.term ? "s3t" : "s3"; }
 
 enum TouchKind { T_NONE, T_TOP, T_SCRUB, T_BUTTON, T_LIST, T_ART, T_MAP, T_SET, T_LOCLIST, T_LOCINDEX, T_SLIDER,
@@ -336,38 +346,84 @@ bool skipBytes(WiFiClient *s, int n) {
   return true;
 }
 
+// Download something the PC has packed (runs of the same 16-bit value squeezed together:
+// title pictures and lyrics are mostly empty background, so they shrink a lot) and unpack it
+// into dst. Returns the unpacked size, -404 if the PC has nothing, or -1 on failure.
+int fetchPacked(const String &path, uint8_t *dst, int cap, uint32_t timeoutMs) {
+  if (!zBuf || !dst) return -1;
+  if (!httpBegin(path, 1500, 3000)) return -1;
+  int code = http.GET();
+  if (code != 200) {
+    if (code > 0) http.end(); else netReset();
+    return code == 404 ? -404 : -1;
+  }
+  int len = http.getSize();
+  if (len <= 0 || len > ZBUF) { netReset(); return -1; }
+  WiFiClient *s = http.getStreamPtr();
+  if (!readExact(s, zBuf, len, timeoutMs)) { netReset(); return -1; }
+  http.end();
+  if (len >= 6 && zBuf[0] == 'R' && zBuf[1] == 'Z') {
+    uint32_t raw = zBuf[2] | (zBuf[3] << 8) | (zBuf[4] << 16) | ((uint32_t)zBuf[5] << 24);
+    if ((int)raw > cap || (raw & 1)) return -1;
+    uint16_t *o = (uint16_t *)dst;
+    uint32_t ow = 0, maxw = raw / 2;
+    int i = 6;
+    while (i + 1 < len && ow < maxw) {
+      uint16_t c = zBuf[i] | (zBuf[i + 1] << 8);
+      i += 2;
+      if (c & 0x8000) {
+        if (i + 1 >= len) return -1;
+        uint16_t v = zBuf[i] | (zBuf[i + 1] << 8);
+        i += 2;
+        uint32_t k = c & 0x7FFF;
+        if (ow + k > maxw) return -1;
+        while (k--) o[ow++] = v;
+      } else {
+        if (ow + c > maxw || i + 2 * c > len) return -1;
+        memcpy(o + ow, zBuf + i, 2 * c);
+        ow += c;
+        i += 2 * c;
+      }
+    }
+    return ow == maxw ? (int)raw : -1;
+  }
+  if (len > cap) return -1;           // an older PC app: not packed
+  memcpy(dst, zBuf, len);
+  return len;
+}
+
 // Song title / artist / album pictures rendered by the PC (into the staging copies).
 bool fetchText(const char *tid) {
-  if (!httpBegin(String("/api/text?p=") + profileName(), 1500, 3000)) return false;
-  if (http.GET() != 200) { netReset(); return false; }
-  WiFiClient *s = http.getStreamPtr();
-  bool ok = true;
-  for (int i = 0; i < 4 && ok; i++) {
-    uint8_t hdr[6];
-    if (!readExact(s, hdr, 6, 2000)) { ok = false; break; }
-    int w = hdr[0] | (hdr[1] << 8), h = hdr[2] | (hdr[3] << 8);
-    bool scroll = hdr[4];
+  uint32_t t0 = millis();
+  int n = fetchPacked(String("/api/text?z=1&p=") + profileName(), rawBuf, RAW_BUF, 4000);
+  if (n < 0) return false;
+  const uint8_t *p = rawBuf, *end = rawBuf + n;
+  for (int i = 0; i < 4; i++) {
+    if (p + 6 > end) return false;
+    int w = p[0] | (p[1] << 8), h = p[2] | (p[3] << 8);
+    bool scroll = p[4];
+    p += 6;
+    int bytes = w * h * 2;
+    if (p + bytes > end) return false;
     TextImg &t = stText[i];
-    if (w * h > t.cap) {          // too big for the buffer: skip it
-      ok = skipBytes(s, w * h * 2);
-      t.w = 0;
-      continue;
+    if (w * h > t.cap) t.w = 0;        // too big for the buffer: leave it out
+    else {
+      if (bytes) memcpy(t.px, p, bytes);
+      t.w = w; t.h = h; t.scroll = scroll; t.offset = 0;
     }
-    if (w * h > 0 && !readExact(s, (uint8_t *)t.px, w * h * 2, 4000)) { ok = false; t.w = 0; break; }
-    t.w = w; t.h = h; t.scroll = scroll; t.offset = 0;
+    p += bytes;
   }
-  if (ok) http.end(); else netReset();
-  if (ok) {
-    LOCK();
-    nf.pendText = true;
-    strcpy(nf.pendTid, tid);
-    nf.pendTextAt = millis();
-    UNLOCK();
-  }
-  return ok;
+  Serial.printf("net: text %d bytes in %lu ms\n", n, millis() - t0);
+  LOCK();
+  nf.pendText = true;
+  strcpy(nf.pendTid, tid);
+  nf.pendTextAt = millis();
+  UNLOCK();
+  return true;
 }
 
 bool fetchArt(const char *aid) {
+  uint32_t t0 = millis();
   if (!httpBegin(String("/api/art?p=") + profileName(), 1500, 3000)) return false;
   int code = http.GET();
   if (code != 200) {
@@ -379,6 +435,7 @@ bool fetchArt(const char *aid) {
   bool ok = readExact(s, (uint8_t *)stArt, ART_S * ART_S * 2, 5000);
   if (ok) http.end(); else netReset();
   if (ok) { LOCK(); nf.pendArt = true; nf.pendArtValid = true; strcpy(nf.pendAid, aid); UNLOCK(); }
+  if (ok) Serial.printf("net: cover in %lu ms\n", millis() - t0);
   return ok;
 }
 
@@ -394,16 +451,25 @@ bool fetchLyrics(const char *lid) {
     return true;
   }
   if (!lyrBuf[0]) return false;
-  if (!httpBegin(String("/api/lyrics?p=") + profileName(), 1500, 6000)) return false;
-  int code = http.GET();
-  if (code != 200) { if (code > 0) http.end(); else netReset(); return false; }
-  int len = http.getSize();
-  if (len <= 8 || len > LYR_BUF) { netReset(); return false; }
+  if (millis() < lyrRetryAt) return false;
+  uint32_t t0 = millis();
   uint8_t *buf = lyrBuf[1 - lyrShown];
-  WiFiClient *s = http.getStreamPtr();
-  bool ok = readExact(s, buf, len, 8000);
-  if (ok) http.end(); else { netReset(); return false; }
-  if (memcmp(buf, "LYR1", 4) != 0) return false;
+  int len = fetchPacked(String("/api/lyrics?z=1&p=") + profileName(), buf, LYR_BUF, 8000);
+  if (len == -404) {                  // the PC has none after all: show the button greyed out
+    LOCK();
+    ui.lyrAvail = false; ui.lyrCount = 0; ui.lyrOn = false;
+    strcpy(nf.lid, lid);
+    nf.icons = true;
+    UNLOCK();
+    Serial.println("net: lyrics 404");
+    return true;
+  }
+  if (len <= 8 || memcmp(buf, "LYR1", 4) != 0) {
+    lyrRetryAt = millis() + 3000;      // don't hammer the PC: try again in a few seconds
+    Serial.printf("net: lyrics failed (%d)\n", len);
+    return false;
+  }
+  Serial.printf("net: lyrics %d bytes in %lu ms\n", len, millis() - t0);
   int count = buf[4] | (buf[5] << 8), w = buf[6] | (buf[7] << 8);
   if (count > LYR_MAX) count = LYR_MAX;
   static uint32_t T[LYR_MAX], OFF[LYR_MAX];
@@ -437,6 +503,16 @@ bool fetchLyrics(const char *lid) {
   nf.icons = true;
   UNLOCK();
   return true;
+}
+
+// send any button presses waiting in the queue (called between downloads, so a skip
+// never waits behind a picture download)
+bool serviceCmds() {
+  char c[48];
+  bool any = false;
+  while (popCmd(c)) { runCmd(c); any = true; }
+  if (any) fastPollUntil = millis() + 2500;   // look for the result quickly
+  return any;
 }
 
 void pollPC() {
@@ -524,11 +600,14 @@ void pollPC() {
   UNLOCK();
 
   bool fail = false;
+  serviceCmds();
   if (needText && !fetchText(tid)) fail = true;
+  serviceCmds();
   if (needArt) {
     if (aid[0] == 0) { LOCK(); nf.pendArt = true; nf.pendArtValid = false; strcpy(nf.pendAid, aid); UNLOCK(); }
     else if (!fetchArt(aid)) fail = true;
   }
+  serviceCmds();
   if (needLyr) fetchLyrics(lid);
   // big downloads keep failing while the small ones work: start the Wi-Fi link over
   if (fail) {
@@ -742,8 +821,7 @@ void netTask(void *) {
     if (WiFi.status() != WL_CONNECTED) { vTaskDelay(pdMS_TO_TICKS(200)); continue; }
     listenForBeacon();
     if (!haveServer) { vTaskDelay(pdMS_TO_TICKS(50)); continue; }
-    char cmd[48];
-    while (popCmd(cmd)) runCmd(cmd);
+    if (serviceCmds()) lastPoll = millis() - 250;
     if (volPending >= 0 && millis() - volSentAt > 120) {
       int v = volPending;
       volPending = -1;
@@ -751,7 +829,7 @@ void netTask(void *) {
       int code;
       httpGet("/api/vol?v=" + String(v), &code);
     }
-    if (millis() - lastPoll >= 400) {
+    if (millis() - lastPoll >= (millis() < fastPollUntil ? 150u : 400u)) {
       lastPoll = millis();
       pollPC();
     }
@@ -1482,7 +1560,7 @@ void updateGlow(uint32_t now) {
   }
   float k = 1;
   if (ui.active && !ui.playing) k = 0.55f + 0.45f * (0.5f + 0.5f * sinf(now / 4000.0f * 2 * PI));
-  else if (ui.vizLive) k = 1 + 0.7f * (ui.ring[0] + ui.ring[1] + ui.ring[2]) / 3;   // bass
+  else if (ui.vizLive) k = 1 + 0.25f * ui.ring[0] + 1.1f * ui.kick;   // bass hits
   glow::update(k);
 }
 
@@ -1490,16 +1568,26 @@ void updateGlow(uint32_t now) {
 void readViz(uint32_t now) {
   int n = vizUdp.parsePacket();
   while (n > 0) {
-    uint8_t buf[48];
+    uint8_t buf[64];
     int len = vizUdp.read(buf, sizeof(buf));
-    if (len >= 2 + VIZ_BANDS && buf[0] == 'V' && buf[1] == 'Z') {
-      for (int k = 0; k < VIZ_BANDS; k++) ui.ring[k] = buf[2 + k] / 255.0f;
+    if (len >= 3 + VIZ_BANDS && buf[0] == 'V' && buf[1] == '2') {          // 24 levels + bass hit
+      for (int k = 0; k < VIZ_BANDS; k++) vizTarget[k] = buf[2 + k] / 255.0f;
+      vizKick = buf[2 + VIZ_BANDS] / 255.0f;
+      vizLastAt = now;
+      ui.vizLive = true;
+    } else if (len >= 38 && buf[0] == 'V' && buf[1] == 'Z') {              // older PC app: 36 levels
+      for (int k = 0; k < VIZ_BANDS; k++) vizTarget[k] = buf[2 + k * 36 / VIZ_BANDS] / 255.0f;
+      vizKick = 0;
       vizLastAt = now;
       ui.vizLive = true;
     }
     n = vizUdp.parsePacket();
   }
-  if (ui.vizLive && now - vizLastAt > 600) ui.vizLive = false;
+  if (ui.vizLive && now - vizLastAt > 600) {
+    ui.vizLive = false;
+    for (int k = 0; k < VIZ_BANDS; k++) vizTarget[k] = 0;
+    vizKick = 0;
+  }
 }
 
 // ---------- screen dimming ----------
@@ -1541,6 +1629,7 @@ void commitSong(uint32_t now) {
     nf.themeRefresh = false;
     if (nf.pendArt) {
       uint16_t *t = ui.art; ui.art = stArt; stArt = t;
+      ui.artGen++;
       ui.artValid = nf.pendArtValid;
       strcpy(nf.aid, nf.pendAid);
       nf.pendArt = false;
@@ -1550,6 +1639,7 @@ void commitSong(uint32_t now) {
     nf.full = true;
   } else if (nf.pendArt) {        // only the cover changed (e.g. it arrived late)
     uint16_t *t = ui.art; ui.art = stArt; stArt = t;
+    ui.artGen++;
     ui.artValid = nf.pendArtValid;
     strcpy(nf.aid, nf.pendAid);
     nf.pendArt = false;
@@ -1563,8 +1653,32 @@ void animateHalo(uint32_t now) {
   float dt = lastHalo ? (now - lastHalo) / 1000.0f : 0;
   if (dt > 0.1f) dt = 0.1f;
   lastHalo = now;
-  bool dirty = false;
+  bool dirty = false;      // the whole left side must be drawn again
+  bool boxDirty = false;   // only the ring square (ring, cover at rest, heart)
   ui.vizT += dt;
+  // visualizer bars glide toward the PC's levels like soft springs: quick to rise with a
+  // little bounce, smooth on the way down. Runs every frame, so Wi-Fi hiccups don't show.
+  if (dt > 0) {
+    int steps = (int)ceilf(dt / 0.006f);
+    float h = dt / steps;
+    for (int st = 0; st < steps; st++) {
+      for (int k = 0; k < VIZ_BANDS; k++) {
+        float x = ui.ring[k], v = ringVel[k], t = vizTarget[k];
+        bool up = t > x;
+        float K = up ? 900.0f : 150.0f, D = up ? 33.0f : 24.5f;
+        v += (K * (t - x) - D * v) * h;
+        x += v * h;
+        if (x < 0) { x = 0; if (v < 0) v = 0; }
+        if (x > 1.15f) { x = 1.15f; if (v > 0) v = 0; }
+        ui.ring[k] = x; ringVel[k] = v;
+      }
+      bool up = vizKick > ui.kick;
+      float K = up ? 1400.0f : 70.0f, D = up ? 45.0f : 16.7f;
+      kickVel += (K * (vizKick - ui.kick) - D * kickVel) * h;
+      ui.kick += kickVel * h;
+      if (ui.kick < 0) { ui.kick = 0; if (kickVel < 0) kickVel = 0; }
+    }
+  }
   // lyrics in / out (0.6 s)
   float want = ui.lyrOn ? 1 : 0;
   if (ui.lyrP != want) {
@@ -1597,10 +1711,10 @@ void animateHalo(uint32_t now) {
     ui.pausedLook += (pl > ui.pausedLook ? 1 : -1) * dt / 0.8f;
     if (ui.pausedLook < 0) ui.pausedLook = 0;
     if (ui.pausedLook > 1) ui.pausedLook = 1;
-    dirty = true;
+    boxDirty = true;
   }
   if (ui.slide < 1) { ui.slide = min(1.0f, (now - slideT0) / 500.0f); dirty = true; }
-  if (ui.heartPop < 1) { ui.heartPop = min(1.0f, (now - heartT0) / 700.0f); dirty = true; }
+  if (ui.heartPop < 1) { ui.heartPop = min(1.0f, (now - heartT0) / 700.0f); boxDirty = true; }
   // Funkytown fish: everything fades out over ~2 s while it slides in; leaves the same way
   float fw = ui.fishOn ? 1 : 0;
   if (ui.fishP != fw) {
@@ -1615,12 +1729,30 @@ void animateHalo(uint32_t now) {
     fish::project(fishSpin, 30, 0.7f);
     dirty = true;
   }
-  // the ring moves all the time (30 fps while playing, slower while it just breathes)
-  uint32_t gap = (ui.playing && ui.vizLive) ? 33 : 66;
-  if (now - lastLeftDraw >= gap) dirty = true;
-  if (dirty && now - lastLeftDraw >= 25) {
+  // the ring moves all the time: ~60 fps while music plays, slower while it just breathes
+  bool ringShown = ui.lyrP < 1 && ui.fishP < 1;
+  uint32_t gap = (ui.playing && ui.vizLive) ? 15 : 40;
+  if (ringShown && now - lastLeftDraw >= gap) boxDirty = true;
+  // at rest (no lyrics, fish, slide or turning cover) only the ring square needs drawing
+  static bool wasRest = false, needFull = false;
+  bool atRest = ui.lyrP <= 0 && ui.fishP <= 0 && ui.slide >= 1 && ui.coverAngle == 0 && !ui.coverScrub;
+  if (atRest && !wasRest) needFull = true;  // one full pass to clean up after the animation
+  wasRest = atRest;
+  if (dirty) needFull = true;
+  if ((needFull || boxDirty) && now - lastLeftDraw >= 12) {
     lastLeftDraw = now;
-    redrawLeft();
+    dirty = needFull;
+    needFull = false;
+    uint32_t us = micros();
+    if (dirty || !atRest) redrawLeft();
+    else drawRegion(RB_X0, RB_Y0, RB_S, RB_S);
+    perfDrawUs += micros() - us;
+    perfFrames++;
+  }
+  if (now - perfAt >= 5000) {
+    if (perfFrames) Serial.printf("screen: %.1f fps, %lu ms per frame\n", perfFrames * 1000.0f / (now - perfAt),
+                                  perfDrawUs / perfFrames / 1000);
+    perfAt = now; perfFrames = 0; perfDrawUs = 0;
   }
   // volume bar fades away after you let go
   if (ui.volShow > 0 && tch.kind != T_VOL && now - volLastTouch > 1200) {
@@ -1844,6 +1976,9 @@ void setup() {
   allocText(stText[1], TW_SCROLL * 32);
   allocText(stText[2], TW_SCROLL * 26);
   allocText(stText[3], TW * 24);
+  zBuf = (uint8_t *)ps_malloc(ZBUF);
+  rawBuf = (uint8_t *)ps_malloc(RAW_BUF);
+  buildRingTable();
   lyrBuf[0] = (uint8_t *)ps_malloc(LYR_BUF);
   lyrBuf[1] = (uint8_t *)ps_malloc(LYR_BUF);
   if (!lyrBuf[0] || !lyrBuf[1]) { free(lyrBuf[0]); free(lyrBuf[1]); lyrBuf[0] = lyrBuf[1] = nullptr; }

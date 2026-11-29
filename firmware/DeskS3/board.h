@@ -147,14 +147,16 @@ static bool begin() {
   bus.data3_io_num = QSPI_D3;
   bus.max_transfer_sz = LCD_CHUNK * 2 + 8;
   bus.flags = SPICOMMON_BUSFLAG_MASTER | SPICOMMON_BUSFLAG_IOMUX_PINS | SPICOMMON_BUSFLAG_QUAD;
-  if (spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO) != ESP_OK) return false;
+  esp_err_t e = spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO);
+  if (e != ESP_OK) { Serial.printf("lcd: bus init failed %d\n", e); return false; }
   spi_device_interface_config_t dc = {};
   dc.mode = 0;
   dc.clock_speed_hz = 80000000;
   dc.spics_io_num = LCD_CS;
   dc.flags = SPI_DEVICE_HALFDUPLEX;
   dc.queue_size = 4;
-  if (spi_bus_add_device(SPI2_HOST, &dc, &dev) != ESP_OK) return false;
+  e = spi_bus_add_device(SPI2_HOST, &dc, &dev);
+  if (e != ESP_OK) { Serial.printf("lcd: add device failed %d\n", e); return false; }
   for (int i = 0; i < 2; i++) {
     tx[i] = (uint16_t *)heap_caps_malloc(LCD_CHUNK * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     if (!tx[i]) return false;
@@ -163,6 +165,7 @@ static bool begin() {
     writeReg(c.cmd, c.data, c.len);
     if (c.delayMs) delay(c.delayMs);
   }
+  Serial.println("lcd: setup done");
   return true;
 }
 
@@ -173,17 +176,24 @@ static void setWindow(int x0, int y0, int x1, int y1) {   // panel coordinates, 
   writeReg(0x2B, b, 4);
 }
 
-static void queueChunk(int i, int pixels) {
+// Pixel data goes out like Espressif's own LCD driver (which the maker's LVGL demo uses):
+// "memory write" (0x2C) once, then all the pixels in one go with the chip-select held low
+// between the pieces, so the screen sees a single continuous write.
+static void queueChunk(int i, int pixels, bool first, bool last) {
   spi_transaction_ext_t &t = tr[i];
   memset(&t, 0, sizeof(t));
   t.base.flags = SPI_TRANS_MODE_QIO | SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR;
-  t.base.cmd = 0x32;                 // 4-wire pixel write
-  t.base.addr = 0x3C << 8;           // "write memory continue", as in the maker's code
-  t.command_bits = 8;
-  t.address_bits = 24;
+  if (!last) t.base.flags |= SPI_TRANS_CS_KEEP_ACTIVE;
+  if (first) {
+    t.base.cmd = 0x32;               // 4-wire pixel write
+    t.base.addr = 0x2C << 8;         // memory write
+    t.command_bits = 8;
+    t.address_bits = 24;
+  }                                  // later pieces: just pixels (0 command / address bits)
   t.base.tx_buffer = tx[i];
   t.base.length = pixels * 16;
-  spi_device_queue_trans(dev, (spi_transaction_t *)&t, portMAX_DELAY);
+  esp_err_t e = spi_device_queue_trans(dev, (spi_transaction_t *)&t, portMAX_DELAY);
+  if (e != ESP_OK) Serial.printf("lcd: queue failed %d\n", e);
 }
 
 // Send a landscape rectangle (x, y, w, h) whose pixels are at src (row stride in pixels).
@@ -201,6 +211,7 @@ static void push(const uint16_t *src, int stride, int x, int y, int w, int h) {
   else setWindow(y, PANEL_H - (x + w), y + h - 1, PANEL_H - 1 - x);
   int total = w * h, sent = 0, buf = 0, pending = 0;
   int col = 0, row = 0;   // position in the output order
+  spi_device_acquire_bus(dev, portMAX_DELAY);   // needed to hold chip-select between pieces
   while (sent < total) {
     int n = min(LCD_CHUNK, total - sent);
     uint16_t *o = tx[buf];
@@ -217,7 +228,7 @@ static void push(const uint16_t *src, int stride, int x, int y, int w, int h) {
       spi_device_get_trans_result(dev, &done, portMAX_DELAY);
       pending--;
     }
-    queueChunk(buf, n);
+    queueChunk(buf, n, sent == 0, sent + n >= total);
     pending++;
     sent += n;
     buf ^= 1;
@@ -231,6 +242,7 @@ static void push(const uint16_t *src, int stride, int x, int y, int w, int h) {
     spi_transaction_t *done;
     spi_device_get_trans_result(dev, &done, portMAX_DELAY);
   }
+  spi_device_release_bus(dev);
 }
 
 }  // namespace lcd

@@ -5,6 +5,7 @@
 #pragma once
 #include <Arduino.h>
 #include "driver/spi_master.h"
+#include "esp_lcd_panel_io.h"
 #include "driver/i2c_master.h"
 #include "driver/i2s_std.h"
 #include "esp_heap_caps.h"
@@ -19,7 +20,7 @@
 #define QSPI_D3    9
 #define TOUCH_SDA  38
 #define TOUCH_SCL  39
-#define TOUCH_RST  48      // also resets the screen (one chip does both)
+#define TOUCH_RST  48
 #define TOUCH_INT  47
 #define RGB_LED    40
 #define AMP_EN     1      // speaker amplifier, LOW = on
@@ -105,24 +106,18 @@ static const InitCmd INIT[] = {
   {0x35, {0x01}, 1, 20},
 };
 
-#define LCD_CHUNK 8192      // pixels per QSPI transfer (16 KB DMA buffer)
+// Talking to the screen goes through Espressif's own LCD driver (esp_lcd), set up exactly
+// like the maker's LVGL demo (which is what the board ships with), so the signals match.
+#define LCD_PIECE 16384     // pixels per piece sent (32 KB buffer, two of them)
 
-static spi_device_handle_t dev;
+static esp_lcd_panel_io_handle_t io = nullptr;
 static uint16_t *tx[2];
-static spi_transaction_ext_t tr[2];
+static int pieceNo = 0;
 static bool flipped = false;  // false: landscape like the maker's rotation 1, true: rotation 3
 
 static void writeReg(uint8_t cmd, const uint8_t *data, uint8_t len) {
-  spi_transaction_ext_t t;
-  memset(&t, 0, sizeof(t));
-  t.base.flags = SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR;
-  t.base.cmd = 0x02;                 // 1-wire register write
-  t.base.addr = (uint32_t)cmd << 8;
-  t.command_bits = 8;
-  t.address_bits = 24;
-  t.base.tx_buffer = len ? data : NULL;
-  t.base.length = 8 * len;
-  spi_device_polling_transmit(dev, (spi_transaction_t *)&t);
+  esp_err_t e = esp_lcd_panel_io_tx_param(io, (0x02 << 24) | ((int)cmd << 8), len ? data : NULL, len);
+  if (e != ESP_OK) Serial.printf("lcd: reg %02X failed %d\n", cmd, e);
 }
 
 static void setInvert(bool on) { writeReg(on ? 0x21 : 0x20, NULL, 0); }
@@ -130,37 +125,37 @@ static void setInvert(bool on) { writeReg(on ? 0x21 : 0x20, NULL, 0); }
 static bool begin() {
   pinMode(LCD_BL, OUTPUT);
   digitalWrite(LCD_BL, LOW);
-  // The screen and touch are one chip with one reset line. Reset it FIRST, then set up
-  // the screen (the maker's LVGL demo does it in this order). Resetting later wipes the screen setup.
-  pinMode(TOUCH_RST, OUTPUT);
-  digitalWrite(TOUCH_RST, HIGH);
-  delay(10);
-  digitalWrite(TOUCH_RST, LOW);
-  delay(20);
-  digitalWrite(TOUCH_RST, HIGH);
-  delay(150);
   spi_bus_config_t bus = {};
+  bus.sclk_io_num = QSPI_SCLK;
   bus.data0_io_num = QSPI_D0;
   bus.data1_io_num = QSPI_D1;
-  bus.sclk_io_num = QSPI_SCLK;
   bus.data2_io_num = QSPI_D2;
   bus.data3_io_num = QSPI_D3;
-  bus.max_transfer_sz = LCD_CHUNK * 2 + 8;
-  bus.flags = SPICOMMON_BUSFLAG_MASTER | SPICOMMON_BUSFLAG_IOMUX_PINS | SPICOMMON_BUSFLAG_QUAD;
+  bus.data4_io_num = -1;
+  bus.data5_io_num = -1;
+  bus.data6_io_num = -1;
+  bus.data7_io_num = -1;
+  bus.max_transfer_sz = LCD_PIECE * 2;
   esp_err_t e = spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO);
   if (e != ESP_OK) { Serial.printf("lcd: bus init failed %d\n", e); return false; }
-  spi_device_interface_config_t dc = {};
-  dc.mode = 0;
-  dc.clock_speed_hz = 80000000;
-  dc.spics_io_num = LCD_CS;
-  dc.flags = SPI_DEVICE_HALFDUPLEX;
-  dc.queue_size = 4;
-  e = spi_bus_add_device(SPI2_HOST, &dc, &dev);
-  if (e != ESP_OK) { Serial.printf("lcd: add device failed %d\n", e); return false; }
+  esp_lcd_panel_io_spi_config_t ic = {};
+  ic.cs_gpio_num = (gpio_num_t)LCD_CS;
+  ic.dc_gpio_num = (gpio_num_t)-1;
+  ic.spi_mode = 0;
+  ic.pclk_hz = 80 * 1000 * 1000;
+  ic.trans_queue_depth = 10;
+  ic.lcd_cmd_bits = 32;
+  ic.lcd_param_bits = 8;
+  ic.flags.quad_mode = 1;
+  e = esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)SPI2_HOST, &ic, &io);
+  if (e != ESP_OK) { Serial.printf("lcd: panel io failed %d\n", e); return false; }
   for (int i = 0; i < 2; i++) {
-    tx[i] = (uint16_t *)heap_caps_malloc(LCD_CHUNK * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    if (!tx[i]) return false;
+    tx[i] = (uint16_t *)heap_caps_malloc(LCD_PIECE * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (!tx[i]) { Serial.println("lcd: no memory for buffers"); return false; }
   }
+  // same order as the maker's driver: software reset, then the setup list
+  writeReg(0x01, NULL, 0);
+  delay(120);
   for (const InitCmd &c : INIT) {
     writeReg(c.cmd, c.data, c.len);
     if (c.delayMs) delay(c.delayMs);
@@ -176,94 +171,37 @@ static void setWindow(int x0, int y0, int x1, int y1) {   // panel coordinates, 
   writeReg(0x2B, b, 4);
 }
 
-// Pixel data goes out like Espressif's own LCD driver (which the maker's LVGL demo uses):
-// "memory write" (0x2C) once, then all the pixels in one go with the chip-select held low
-// between the pieces, so the screen sees a single continuous write.
-static void queueChunk(int i, int pixels, bool first, bool last) {
-  spi_transaction_ext_t &t = tr[i];
-  memset(&t, 0, sizeof(t));
-  t.base.flags = SPI_TRANS_MODE_QIO | SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR;
-  if (!last) t.base.flags |= SPI_TRANS_CS_KEEP_ACTIVE;
-  if (first) {
-    t.base.cmd = 0x32;               // 4-wire pixel write
-    t.base.addr = 0x2C << 8;         // memory write
-    t.command_bits = 8;
-    t.address_bits = 24;
-  }                                  // later pieces: just pixels (0 command / address bits)
-  t.base.tx_buffer = tx[i];
-  t.base.length = pixels * 16;
-  esp_err_t e = spi_device_queue_trans(dev, (spi_transaction_t *)&t, portMAX_DELAY);
-  if (e != ESP_OK) Serial.printf("lcd: queue failed %d\n", e);
-}
-
 // Send a landscape rectangle (x, y, w, h) whose pixels are at src (row stride in pixels).
-// The panel is portrait, so the rectangle is turned sideways on the way out.
+// The panel is portrait, so the rectangle is turned sideways on the way out. It goes in pieces
+// of whole landscape columns; each piece is its own small window + "memory write".
 static void push(const uint16_t *src, int stride, int x, int y, int w, int h) {
-  if (w <= 0 || h <= 0) return;
+  if (w <= 0 || h <= 0 || !io) return;
   // the controller needs the panel column range (our y range) in steps of 4
-  int y0 = y & ~3, y1 = (y + h + 3) & ~3;
-  if (y1 > PANEL_W) y1 = PANEL_W;
-  if (y0 != y || y1 != y + h) {   // callers keep to steps of 4; anything else is skipped safely
+  if ((y & 3) || (h & 3)) {
     Serial.printf("lcd::push unaligned y=%d h=%d\n", y, h);
     return;
   }
-  if (!flipped) setWindow(PANEL_W - (y + h), x, PANEL_W - 1 - y, x + w - 1);
-  else setWindow(y, PANEL_H - (x + w), y + h - 1, PANEL_H - 1 - x);
-  int total = w * h, sent = 0, buf = 0, pending = 0;
-  int col = 0, row = 0;   // position in the output order
-  spi_device_acquire_bus(dev, portMAX_DELAY);   // needed to hold chip-select between pieces
-  while (sent < total) {
-    int n = min(LCD_CHUNK, total - sent);
-    uint16_t *o = tx[buf];
-    for (int k = 0; k < n; k++) {
-      // output order: one landscape column at a time
-      int c = flipped ? (w - 1 - col) : col;
-      int r = flipped ? row : (h - 1 - row);
-      uint16_t p = src[r * stride + c];
-      o[k] = (p >> 8) | (p << 8);       // the panel wants the high byte first
-      if (++row == h) { row = 0; col++; }
+  int colsPer = LCD_PIECE / h;
+  if (colsPer < 1) return;
+  for (int c0 = 0; c0 < w; c0 += colsPer) {
+    int nc = min(colsPer, w - c0);
+    // landscape columns c0..c0+nc-1 of the rectangle
+    uint16_t *o = tx[pieceNo & 1];   // free: the piece that used it finished before the last window change
+    pieceNo++;
+    int k = 0;
+    for (int i = 0; i < nc; i++) {
+      int c = flipped ? (w - 1 - (c0 + i)) : (c0 + i);
+      for (int j = 0; j < h; j++) {
+        int r = flipped ? j : (h - 1 - j);
+        uint16_t p = src[r * stride + c];
+        o[k++] = (p >> 8) | (p << 8);   // the panel wants the high byte first
+      }
     }
-    if (pending == 2) {
-      spi_transaction_t *done;
-      spi_device_get_trans_result(dev, &done, portMAX_DELAY);
-      pending--;
-    }
-    queueChunk(buf, n, sent == 0, sent + n >= total);
-    pending++;
-    sent += n;
-    buf ^= 1;
-    if (pending == 2) {   // make sure the buffer we fill next is free
-      spi_transaction_t *done;
-      spi_device_get_trans_result(dev, &done, portMAX_DELAY);
-      pending--;
-    }
-  }
-  while (pending--) {
-    spi_transaction_t *done;
-    spi_device_get_trans_result(dev, &done, portMAX_DELAY);
-  }
-  spi_device_release_bus(dev);
-}
-
-// Diagnostic: ask the screen for its ID and status (single-wire read). Prints the raw bytes.
-static void readDiag() {
-  const uint8_t ops[2] = {0x03, 0x0B};
-  const uint8_t regs[3] = {0x04, 0x09, 0x0A};
-  for (uint8_t op : ops) {
-    for (uint8_t reg : regs) {
-      spi_transaction_ext_t t;
-      memset(&t, 0, sizeof(t));
-      t.base.flags = SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR | SPI_TRANS_VARIABLE_DUMMY | SPI_TRANS_USE_RXDATA;
-      t.base.cmd = op;
-      t.base.addr = (uint32_t)reg << 8;
-      t.command_bits = 8;
-      t.address_bits = 24;
-      t.dummy_bits = (op == 0x0B) ? 8 : 0;
-      t.base.rxlength = 32;
-      esp_err_t e = spi_device_polling_transmit(dev, (spi_transaction_t *)&t);
-      Serial.printf("diag: lcd read op %02X reg %02X -> err %d, %02X %02X %02X %02X\n", op, reg, e,
-                    t.base.rx_data[0], t.base.rx_data[1], t.base.rx_data[2], t.base.rx_data[3]);
-    }
+    int lx = x + c0;                     // landscape x range of this piece: lx .. lx+nc-1
+    if (!flipped) setWindow(PANEL_W - (y + h), lx, PANEL_W - 1 - y, lx + nc - 1);
+    else setWindow(y, PANEL_H - (x + w) + c0, y + h - 1, PANEL_H - (x + w) + c0 + nc - 1);
+    esp_err_t e = esp_lcd_panel_io_tx_color(io, (0x32 << 24) | (0x2C << 8), o, (size_t)k * 2);
+    if (e != ESP_OK) Serial.printf("lcd: color failed %d\n", e);
   }
 }
 
@@ -321,7 +259,14 @@ static bool begin() {
   dc.scl_speed_hz = 400000;
   if (i2c_master_bus_add_device(i2cBus, &dc, &dev) != ESP_OK) return false;
   pinMode(TOUCH_INT, INPUT_PULLUP);
-  // (no reset here: the reset line is shared with the screen, which lcd::begin already reset)
+  // reset, same timing and order as the maker's LVGL demo (after the screen is set up)
+  pinMode(TOUCH_RST, OUTPUT);
+  digitalWrite(TOUCH_RST, HIGH);
+  delay(10);
+  digitalWrite(TOUCH_RST, LOW);
+  delay(100);
+  digitalWrite(TOUCH_RST, HIGH);
+  delay(100);
   uint8_t st = 0xFF;
   for (int i = 0; i < 100; i++) {          // wait until the touch controller is ready
     if (readReg(0x0001, &st, 1) && (st & 0x0F) == 0) break;

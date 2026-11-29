@@ -124,6 +124,7 @@ struct TextImg {
   int w = 0, h = 0;
   bool scroll = false;     // wider than the space: scroll it
   int offset = 0;          // current scroll position in pixels
+  float fpos = 0;          // smooth scroll position (pixels, with fraction)
 };
 
 struct WxHour { int hour = 0; int code = 0; bool day = true; float t = 0; };
@@ -155,6 +156,7 @@ struct UiState {
   bool scrubbing = false;
   int scrubMs = 0;
   int pressed = -1;        // 0 prev, 1 play, 2 next, 3 heart, 4 add
+  float pressK[5] = {1, 1, 1, 1, 1};   // button size while pressed (shrinks, pops back)
   // time
   bool timeValid = false;
   int64_t utc = 0;         // seconds (UTC)
@@ -180,7 +182,7 @@ struct UiState {
   int otaProgress = -1;    // -1 = no update running
   // playlist picker
   bool plOpen = false, plLoading = false;
-  int plCount = 0, plScroll = 0;
+  int plCount = 0, plScroll = 0;   // plScroll: pixels
   char plNames[24][36];
   // location picker
   bool locOpen = false, locLoading = false;
@@ -189,7 +191,7 @@ struct UiState {
   char locTitle[32] = "";
   char *locBuf = nullptr;  // lines from the PC: "name\tid" or "name\tlat\tlon"
   uint16_t *locOff = nullptr;
-  int locCount = 0, locScroll = 0;
+  int locCount = 0, locScroll = 0;   // locScroll: pixels
   // toast
   char toast[48] = "";
   bool toastOn = false;
@@ -198,6 +200,11 @@ struct UiState {
   float ring[VIZ_BANDS];         // smoothed visualizer levels 0..1 (what is drawn)
   float kick = 0;                // bass-hit swell 0..1 (what is drawn)
   uint32_t artGen = 0;           // goes up every time the cover changes
+  uint32_t artOldGen = 0;        // artGen of the cover in artOld (for the slide)
+  int vizSens = 1;               // visualizer feel: 0 calm, 1 normal, 2 wild
+  int fps = 0;                   // last measured frame rate (Settings > About)
+  bool idleOn = false;           // idle clock setting
+  float idleP = 0;               // 0 Now Playing .. 1 idle clock
   bool vizLive = false;          // levels are arriving from the PC
   float vizT = 0;                // seconds of animation time (breathing / scope wobble)
   int ringColor = 0;             // 0 = auto (album), 1.. = fixed colours
@@ -365,10 +372,41 @@ static void drawAddIcon(Canvas &c, float cx, float cy, uint16_t col) {
   c.line(cx, cy - 6, cx, cy + 6, 2.3f, col);
 }
 
+static void drawHeartK(Canvas &c, float cx, float cy, uint16_t fill, uint16_t bg, bool solid, float k) {
+  c.fillCircle(cx - 6.7f * k, cy - 4 * k, 7.5f * k, fill);
+  c.fillCircle(cx + 6.7f * k, cy - 4 * k, 7.5f * k, fill);
+  c.fillTri(cx - 13.9f * k, cy - 1.6f * k, cx + 13.9f * k, cy - 1.6f * k, cx, cy + 12.7f * k, fill);
+  if (!solid) {
+    c.fillCircle(cx - 6.7f * k, cy - 4 * k, 5.1f * k, bg);
+    c.fillCircle(cx + 6.7f * k, cy - 4 * k, 5.1f * k, bg);
+    c.fillTri(cx - 10.9f * k, cy - 2.4f * k, cx + 10.9f * k, cy - 2.4f * k, cx, cy + 9.3f * k, bg);
+  }
+}
+static void drawAddIconK(Canvas &c, float cx, float cy, uint16_t col, float k) {
+  c.ring(cx, cy, 14 * k, 2.3f, col);
+  c.line(cx - 6 * k, cy, cx + 6 * k, cy, 2.3f, col);
+  c.line(cx, cy - 6 * k, cx, cy + 6 * k, 2.3f, col);
+}
+
 static void drawTextImg(Canvas &c, int x, int y, const TextImg &t) {
   if (!t.px || t.w <= 0) return;
   if (t.scroll) {
-    c.blitPart(x, y, t.px, t.w, t.h, t.offset % t.w, TW);
+    // smooth: blend neighbouring pixels for the part of a pixel we've moved
+    int x0 = x, y0 = y, x1 = x + TW, y1 = y + t.h;
+    if (!c.clip(x0, y0, x1, y1)) return;
+    float fp = t.fpos;
+    int base = (int)fp;
+    uint8_t fr = (uint8_t)((fp - base) * 255);
+    for (int yy = y0; yy < y1; yy++) {
+      const uint16_t *row = t.px + (yy - y) * t.w;
+      uint16_t *p = c.at(x0, yy);
+      int col = (base + (x0 - x)) % t.w;
+      for (int xx = x0; xx < x1; xx++) {
+        int nx = col + 1 == t.w ? 0 : col + 1;
+        *p++ = fr ? mix565(row[col], row[nx], fr) : row[col];
+        col = nx;
+      }
+    }
   } else {
     c.blit(x, y, t.px, t.w, t.h);
   }
@@ -507,35 +545,56 @@ static void drawRing(Canvas &c, const UiState &s, float fade, float alpha, float
   }
 }
 
-// The cover at rest (not turning or moving) is drawn once and then just copied each frame.
-static uint16_t *coverCache = nullptr;
-static uint32_t ccGen = 0xFFFFFFFF;
-static uint16_t ccBg = 0;
-static uint8_t ccDark = 255;
-static bool ccValid = false;
+// A round cover drawn once (on its background) and then just copied each frame: one for the
+// cover at rest, one for the previous song's cover while it slides away.
 #define CC_S (2 * COVER_R + 2)
-static void drawCoverCached(Canvas &c, const UiState &s, uint8_t dark, uint16_t bg) {
-  if (!coverCache) {
+struct CoverCache {
+  uint16_t *buf = nullptr;
+  uint32_t gen = 0xFFFFFFFF;
+  uint16_t bg = 0;
+  uint8_t dark = 255;
+  bool valid = false;
+};
+static CoverCache ccNow, ccOld;
+static bool ensureCover(CoverCache &cc, const uint16_t *art, bool valid, uint32_t gen, uint8_t dark, uint16_t bg) {
+  if (!cc.buf) {
 #if defined(ARDUINO)
-    coverCache = (uint16_t *)ps_malloc(CC_S * CC_S * 2);
+    cc.buf = (uint16_t *)ps_malloc(CC_S * CC_S * 2);
 #else
-    coverCache = (uint16_t *)malloc(CC_S * CC_S * 2);
+    cc.buf = (uint16_t *)malloc(CC_S * CC_S * 2);
 #endif
-    if (!coverCache) { drawCover(c, s.art, s.artValid, COVER_CX, COVER_CY, COVER_R, 0, 255, dark, bg); return; }
+    if (!cc.buf) return false;
   }
-  const int cx0 = COVER_CX - CC_S / 2, cy0 = COVER_CY - CC_S / 2;
-  if (s.artGen != ccGen || s.artValid != ccValid || bg != ccBg || dark != ccDark) {
+  if (gen != cc.gen || valid != cc.valid || bg != cc.bg || dark != cc.dark) {
+    const int cx0 = COVER_CX - CC_S / 2, cy0 = COVER_CY - CC_S / 2;
     Canvas t;
-    t.attach(coverCache, CC_S * CC_S);
+    t.attach(cc.buf, CC_S * CC_S);
     t.setArea(cx0, cy0, CC_S, CC_S);
     t.fillRect(cx0, cy0, CC_S, CC_S, bg);
-    drawCover(t, s.art, s.artValid, COVER_CX, COVER_CY, COVER_R, 0, 255, dark, bg);
-    ccGen = s.artGen; ccValid = s.artValid; ccBg = bg; ccDark = dark;
+    drawCover(t, art, valid, COVER_CX, COVER_CY, COVER_R, 0, 255, dark, bg);
+    cc.gen = gen; cc.valid = valid; cc.bg = bg; cc.dark = dark;
   }
-  int x0 = cx0, y0 = cy0, x1 = cx0 + CC_S, y1 = cy0 + CC_S;
+  return true;
+}
+// copy a cached cover centred at (cx, cy); alpha < 255 fades it over what is there
+static void blitCover(Canvas &c, const CoverCache &cc, int cx, int cy, uint8_t alpha) {
+  if (alpha == 0) return;
+  int ox = cx - CC_S / 2, oy = cy - CC_S / 2;
+  int x0 = ox, y0 = oy, x1 = ox + CC_S, y1 = oy + CC_S;
   if (!c.clip(x0, y0, x1, y1)) return;
-  for (int y = y0; y < y1; y++)
-    memcpy(c.at(x0, y), coverCache + (y - cy0) * CC_S + (x0 - cx0), (x1 - x0) * 2);
+  for (int y = y0; y < y1; y++) {
+    const uint16_t *src = cc.buf + (y - oy) * CC_S + (x0 - ox);
+    uint16_t *d = c.at(x0, y);
+    if (alpha == 255) { memcpy(d, src, (x1 - x0) * 2); continue; }
+    for (int x = x0; x < x1; x++, src++, d++) *d = mix565(*d, *src, alpha);
+  }
+}
+static void drawCoverCached(Canvas &c, const UiState &s, uint8_t dark, uint16_t bg) {
+  if (!ensureCover(ccNow, s.art, s.artValid, s.artGen, dark, bg)) {
+    drawCover(c, s.art, s.artValid, COVER_CX, COVER_CY, COVER_R, 0, 255, dark, bg);
+    return;
+  }
+  blitCover(c, ccNow, COVER_CX, COVER_CY, 255);
 }
 
 // terminal mode: one glowing oscilloscope line around the cover
@@ -591,7 +650,8 @@ static void drawRepeatIcon(Canvas &c, float cx, float cy, uint16_t col, uint16_t
   if (one) { c.fillCircle(cx + 11, cy - 8, 5, col); c.fillRect((int)cx + 10, (int)cy - 11, 2, 6, bg); }
 }
 
-static void drawLyrics(Canvas &c, const UiState &s, float opacity) {
+// flatBg: the background colour when nothing else is under the lyrics (0xFFFFFFFF if not)
+static void drawLyrics(Canvas &c, const UiState &s, float opacity, uint32_t flatBg = 0xFFFFFFFF) {
   if (opacity <= 0.01f || !s.lyrData || s.lyrCount <= 0) return;
   const int cy0 = LYR_Y, cy1 = LYR_Y + LYR_H;
   const float fadeH = LYR_H * 0.22f;
@@ -608,6 +668,19 @@ static void drawLyrics(Canvas &c, const UiState &s, float opacity) {
     for (int yy = y0; yy < y1; yy++) {
       float edge = fminf((yy - cy0) / fadeH, (cy1 - yy) / fadeH);
       float m = la * opacity * clamp01(edge);
+      if (flatBg != 0xFFFFFFFF && m > 0.01f) {   // plain background under the lyrics: look the colours up
+        uint16_t lut[16];
+        for (int k = 0; k < 16; k++) lut[k] = mix565((uint16_t)flatBg, C_WHITE, (uint8_t)(k * 17 * m));
+        int rowBase = (yy - top) * s.lyrW;
+        uint16_t *p = c.at(x0, yy);
+        for (int xx = x0; xx < x1; xx++, p++) {
+          int idx = rowBase + (xx - LYR_X);
+          uint8_t b = px[idx >> 1];
+          uint8_t nib = (idx & 1) ? (b & 0x0F) : (b >> 4);
+          if (nib) *p = lut[nib];
+        }
+        continue;
+      }
       if (m <= 0.01f) continue;
       int rowBase = (yy - top) * s.lyrW;
       for (int xx = x0; xx < x1; xx++) {
@@ -645,16 +718,26 @@ static void renderNowPlaying(Canvas &c, const UiState &s) {
   uint8_t dark = (uint8_t)(s.pausedLook * 90);
 
   bool atRest = s.lyrP <= 0 && s.fishP <= 0 && s.slide >= 1 && s.coverAngle == 0 && !s.coverScrub;
+  // song change at rest otherwise: both covers come from the caches (fast), then the ring
+  bool fastSlide = s.slide < 1 && s.artOld && s.lyrP <= 0 && s.fishP <= 0 && s.coverAngle == 0 && !s.coverScrub &&
+                   ensureCover(ccNow, s.art, s.artValid, s.artGen, dark, bg) &&
+                   ensureCover(ccOld, s.artOld, s.artOldValid, s.artOldGen, dark, bg);
   if (atRest) {
     drawCoverCached(c, s, dark, bg);
     if (s.term) drawScope(c, s, 0, 1, 1, bg);
     else drawRing(c, s, 0, 1, 1, bg);
+  } else if (fastSlide) {
+    float off = s.slideDir * 150 * sk;
+    blitCover(c, ccOld, (int)lroundf(COVER_CX + off), COVER_CY, (uint8_t)((1 - sk) * 255));
+    blitCover(c, ccNow, (int)lroundf(COVER_CX - s.slideDir * 150 * (1 - sk)), COVER_CY, (uint8_t)(sk * 255));
+    if (s.term) drawScope(c, s, 0, 1, dip, bg);
+    else drawRing(c, s, 0, 1, dip, bg);
   } else {
     if (s.term) drawScope(c, s, ringFade, fadeAll, dip, bg);
     else drawRing(c, s, ringFade, fadeAll, dip, bg);
   }
-  drawLyrics(c, s, clamp01((e - 0.45f) / 0.55f) * fadeAll);
-  if (atRest) {
+  drawLyrics(c, s, clamp01((e - 0.45f) / 0.55f) * fadeAll, (s.lyrP >= 1 && s.fishP <= 0) ? bg : 0xFFFFFFFFu);
+  if (atRest || fastSlide) {
   } else if (s.slide < 1 && s.artOld) {
     float off = s.slideDir * 150 * sk;
     drawCover(c, s.artOld, s.artOldValid, ccx + off, ccy, cr, 0, (uint8_t)((1 - sk) * 255 * fadeAll), dark, bg);
@@ -690,9 +773,9 @@ static void renderNowPlaying(Canvas &c, const UiState &s) {
 
   // heart, add to playlist, lyrics
   uint16_t iconCol = s.spotify ? C_GREY_TEXT : mix565(bg, C_WHITE, 70);
-  if (s.liked == 1) drawHeart(c, HEART_CX, ICON_CY, C_SPOTIFY_GREEN, bg, true);
-  else drawHeart(c, HEART_CX, ICON_CY, s.pressed == 3 ? C_WHITE : iconCol, bg, false);
-  drawAddIcon(c, ADD_CX, ICON_CY, s.pressed == 4 ? C_WHITE : iconCol);
+  if (s.liked == 1) drawHeartK(c, HEART_CX, ICON_CY, C_SPOTIFY_GREEN, bg, true, s.pressK[3]);
+  else drawHeartK(c, HEART_CX, ICON_CY, s.pressed == 3 ? C_WHITE : iconCol, bg, false, s.pressK[3]);
+  drawAddIconK(c, ADD_CX, ICON_CY, s.pressed == 4 ? C_WHITE : iconCol, s.pressK[4]);
   if (s.lyrOn) {
     uint16_t acc = s.term ? C_WHITE : ringColorOf(s);
     c.fillCircle(LYRB_CX, ICON_CY, 19, acc);
@@ -722,12 +805,13 @@ static void renderNowPlaying(Canvas &c, const UiState &s) {
 
   // controls
   uint16_t pc = s.pressed == 0 ? C_GREY_TEXT : C_WHITE;
-  c.fillRect(PREV_CX - 13, CTRL_CY - 11, 4, 22, pc);
-  c.fillTri(PREV_CX + 11, CTRL_CY - 11, PREV_CX + 11, CTRL_CY + 11, PREV_CX - 8, CTRL_CY, pc);
+  float k0 = s.pressK[0], k2 = s.pressK[2], k1 = s.pressK[1];
+  c.fillRoundRect(PREV_CX - 13 * k0, CTRL_CY - 11 * k0, 4 * k0, 22 * k0, 0.5f, pc);
+  c.fillTri(PREV_CX + 11 * k0, CTRL_CY - 11 * k0, PREV_CX + 11 * k0, CTRL_CY + 11 * k0, PREV_CX - 8 * k0, CTRL_CY, pc);
   uint16_t nc = s.pressed == 2 ? C_GREY_TEXT : C_WHITE;
-  c.fillTri(NEXT_CX - 11, CTRL_CY - 11, NEXT_CX - 11, CTRL_CY + 11, NEXT_CX + 8, CTRL_CY, nc);
-  c.fillRect(NEXT_CX + 9, CTRL_CY - 11, 4, 22, nc);
-  float r = s.pressed == 1 ? PLAY_R - 2 : PLAY_R;
+  c.fillTri(NEXT_CX - 11 * k2, CTRL_CY - 11 * k2, NEXT_CX - 11 * k2, CTRL_CY + 11 * k2, NEXT_CX + 8 * k2, CTRL_CY, nc);
+  c.fillRoundRect(NEXT_CX + 9 * k2, CTRL_CY - 11 * k2, 4 * k2, 22 * k2, 0.5f, nc);
+  float r = PLAY_R * k1;
   uint16_t ink;
   if (s.term) {   // outlined box
     c.fillRoundRect((int)(PLAY_CX - r), (int)(CTRL_CY - r), (int)(2 * r), (int)(2 * r), 6, C_WHITE);
@@ -738,10 +822,10 @@ static void renderNowPlaying(Canvas &c, const UiState &s) {
     ink = C_BLACK;
   }
   if (s.playing) {
-    c.fillRoundRect(PLAY_CX - 8, CTRL_CY - 9, 5, 18, 1.5f, ink);
-    c.fillRoundRect(PLAY_CX + 3, CTRL_CY - 9, 5, 18, 1.5f, ink);
+    c.fillRoundRect(PLAY_CX - 8 * k1, CTRL_CY - 9 * k1, 5 * k1, 18 * k1, 1.5f, ink);
+    c.fillRoundRect(PLAY_CX + 3 * k1, CTRL_CY - 9 * k1, 5 * k1, 18 * k1, 1.5f, ink);
   } else {
-    c.fillTri(PLAY_CX - 6, CTRL_CY - 10, PLAY_CX - 6, CTRL_CY + 10, PLAY_CX + 10, CTRL_CY, ink);
+    c.fillTri(PLAY_CX - 6 * k1, CTRL_CY - 10 * k1, PLAY_CX - 6 * k1, CTRL_CY + 10 * k1, PLAY_CX + 10 * k1, CTRL_CY, ink);
   }
   // up next
   if (s.upNextOn && s.upNext[0]) {
@@ -763,35 +847,50 @@ static void renderNowPlaying(Canvas &c, const UiState &s) {
   drawToast(c, s);
 }
 
+static int plMaxScroll(const UiState &s) { int m = s.plCount * PL_ROW_H - (SCR_H - PL_TOP); return m > 0 ? m : 0; }
+static int locMaxScroll(const UiState &s) { int m = s.locCount * PL_ROW_H - (SCR_H - PL_TOP); return m > 0 ? m : 0; }
+
+// scroll bar for a list scrolled by pixels (also works while stretched past the ends)
+static void drawListThumb(Canvas &c, int scroll, int maxS, int contentH, int top, int x) {
+  if (maxS <= 0) return;
+  int trackH = SCR_H - top - 12;
+  int thumbH = trackH * (SCR_H - top) / contentH;
+  if (thumbH < 24) thumbH = 24;
+  int over = scroll < 0 ? -scroll : scroll > maxS ? scroll - maxS : 0;   // squash when stretched
+  int th = thumbH - over / 2;
+  if (th < 10) th = 10;
+  int sc = scroll < 0 ? 0 : scroll > maxS ? maxS : scroll;
+  int ty = top + 6 + (trackH - thumbH) * sc / maxS;
+  if (scroll > maxS) ty += thumbH - th;
+  c.fillRoundRect(x, ty, 4, th, 2, rgb(90, 90, 90));
+}
+
 static void renderPlaylists(Canvas &c, const UiState &s) {
   uint16_t bg = rgb(18, 18, 18);
-  c.fillRect(0, 0, SCR_W, SCR_H, bg);
-  c.text(20, 24, "Add to playlist", F_TITLE, C_WHITE);
-  drawCloseButton(c);
+  c.fillRect(c.ox, c.oy, c.w, c.h, bg);
   if (s.plLoading) {
     c.textCentered(SCR_W / 2, 160, "Loading playlists...", F_BODY, C_GREY_TEXT);
   } else if (s.plCount == 0) {
     c.textCentered(SCR_W / 2, 146, "No playlists found", F_BODY, C_GREY_TEXT);
     c.textCentered(SCR_W / 2, 176, "Connect Spotify from the tray icon", F_SMALL, C_DIM_TEXT);
   } else {
-    for (int i = 0; i < PL_ROWS; i++) {
-      int idx = s.plScroll + i;
-      if (idx >= s.plCount) break;
-      int y = PL_TOP + i * PL_ROW_H;
+    int first = s.plScroll > 0 ? s.plScroll / PL_ROW_H : 0;
+    for (int idx = first; idx < s.plCount; idx++) {
+      int y = PL_TOP + idx * PL_ROW_H - s.plScroll;
+      if (y >= SCR_H) break;
+      if (y + PL_ROW_H <= PL_TOP - 30) continue;
       c.fillRoundRect(20, y + 5, 34, 34, 5, rgb(40, 40, 40));
       c.fillCircle(33, y + 29, 4.6f, C_GREY_TEXT);
       c.fillRect(36, y + 13, 3, 16, C_GREY_TEXT);
       c.textFit(70, y + 11, s.plNames[idx], F_BODY, C_WHITE, SCR_W - 100);
     }
-    if (s.plCount > PL_ROWS) {
-      // scroll hint
-      int trackH = PL_ROWS * PL_ROW_H - 8;
-      int thumbH = trackH * PL_ROWS / s.plCount;
-      int maxScroll = s.plCount - PL_ROWS;
-      int ty = PL_TOP + 4 + (trackH - thumbH) * s.plScroll / (maxScroll > 0 ? maxScroll : 1);
-      c.fillRoundRect(SCR_W - 10, ty, 4, thumbH, 2, rgb(90, 90, 90));
-    }
+    drawListThumb(c, s.plScroll, plMaxScroll(s), s.plCount * PL_ROW_H, PL_TOP, SCR_W - 10);
   }
+  // header on top of the rows that scroll under it
+  c.fillRect(0, 0, SCR_W, PL_TOP - 4, bg);
+  if (s.plScroll > 2) c.fillRect(0, PL_TOP - 5, SCR_W, 1, rgb(40, 40, 40));
+  c.text(20, 24, "Add to playlist", F_TITLE, C_WHITE);
+  drawCloseButton(c);
   drawToast(c, s);
 }
 
@@ -1087,18 +1186,18 @@ static void renderMap(Canvas &c, const UiState &s) {
 
 // ---------------- Settings (Apple style) ----------------
 enum SetRow { SR_LOCATION, SR_UNITS, SR_24H, SR_LANG,
-              SR_INVERT, SR_ANIM, SR_FLIP, SR_DIM, SR_DIMMIN, SR_NIGHT, SR_NSTART, SR_NEND,
-              SR_RING, SR_UPNEXT, SR_TERM,
-              SR_GLOW, SR_CHIRP, SR_FIRMWARE, SR_APP, SR_WIFI, SR_COUNT,
+              SR_INVERT, SR_ANIM, SR_FLIP, SR_DIM, SR_DIMMIN, SR_NIGHT, SR_NSTART, SR_NEND, SR_IDLE,
+              SR_RING, SR_SENS, SR_UPNEXT, SR_TERM,
+              SR_GLOW, SR_CHIRP, SR_FIRMWARE, SR_APP, SR_STATUS, SR_WIFI, SR_COUNT,
               SR_ABRI };   // (no light sensor on this board, so no Auto-Brightness row)
 struct SetGroup { const char *title; int first, count; };
 static const SetGroup SET_GROUPS[] = {
   {"WEATHER & TIME", SR_LOCATION, 3},
   {"GENERAL", SR_LANG, 1},
-  {"DISPLAY", SR_INVERT, 8},
-  {"NOW PLAYING", SR_RING, 3},
+  {"DISPLAY", SR_INVERT, 9},
+  {"NOW PLAYING", SR_RING, 4},
   {"SOUND & LIGHT", SR_GLOW, 2},
-  {"ABOUT", SR_FIRMWARE, 3},
+  {"ABOUT", SR_FIRMWARE, 4},
 };
 #define SET_NGROUPS 6
 #define STEP_MINUS_CX 300   // night start / end: [-] time [+]
@@ -1191,6 +1290,9 @@ static void drawSetRow(Canvas &c, const UiState &s, int row, int y) {
     case SR_RING: label = "Ring color"; break;
     case SR_UPNEXT: label = "Up Next"; break;
     case SR_TERM: label = "Terminal mode"; break;
+    case SR_IDLE: label = "Idle clock"; break;
+    case SR_SENS: label = "Visualizer feel"; break;
+    case SR_STATUS: label = "Visualizer"; break;
   }
   c.text(32, ty, label, F_BODY, C_WHITE);
   switch (row) {
@@ -1234,6 +1336,24 @@ static void drawSetRow(Canvas &c, const UiState &s, int row, int y) {
     }
     case SR_UPNEXT: drawToggle(c, SET_TOGGLE_X, y + 6, s.upNextOn); break;
     case SR_TERM: drawToggle(c, SET_TOGGLE_X, y + 6, s.term); break;
+    case SR_IDLE: drawToggle(c, SET_TOGGLE_X, y + 6, s.idleOn); break;
+    case SR_SENS: {
+      static const char *SN[] = {"Calm", "Normal", "Wild"};
+      c.textRight(428, ty, SN[s.vizSens % 3], F_BODY, C_APPLE_GREY2);
+      drawChevron(c, 446, y + SET_ROW_H / 2, false, rgb(99, 99, 102));
+      break;
+    }
+    case SR_STATUS: {
+      if (s.vizLive) {
+        if (s.fps > 0) sprintf(buf, "Live  %d fps", s.fps); else strcpy(buf, "Live");
+        int w = c.textWidth(buf, F_BODY);
+        c.textRight(450, ty, buf, F_BODY, C_APPLE_GREY2);
+        c.fillCircle(450 - w - 12, y + SET_ROW_H / 2, 4.5f, C_APPLE_GREEN);
+      } else {
+        c.textRight(450, ty, s.appVer > 0 ? "No sound data" : "PC not connected", F_BODY, C_APPLE_GREY2);
+      }
+      break;
+    }
     case SR_FIRMWARE:
       if (s.otaProgress >= 0) {
         sprintf(buf, "Updating %d%%", s.otaProgress);
@@ -1258,34 +1378,106 @@ static void drawSetRow(Canvas &c, const UiState &s, int row, int y) {
   }
 }
 
-static void renderSettings(Canvas &c, const UiState &s) {
-  c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK);
-  int off = -s.setScroll;
+// Everything a settings row shows (except the live Visualizer row): when this changes the
+// stored picture of the list is drawn again.
+static uint32_t settingsSig(const UiState &s) {
+  uint32_t h = 2166136261u;
+  auto mixv = [&](uint32_t v) { h = (h ^ v) * 16777619u; };
+  auto mixs = [&](const char *t) { for (; *t; t++) mixv((uint8_t)*t); mixv(0); };
+  mixv(s.h24); mixv(s.unitC); mixv(s.autoBri); mixv(s.glow); mixv(s.chirpVol); mixv(s.locNear);
+  mixs(s.locName); mixv(s.fw); mixv(s.fwLatest); mixv(s.appVer); mixv(s.fwReady); mixs(s.ssid);
+  mixv(s.invert); mixv(s.anim); mixv(s.flipped); mixv(s.otaProgress); mixv(s.dimOn); mixv(s.dimMin);
+  mixv(s.nightOn); mixv(s.nightStart); mixv(s.nightEnd); mixv(s.ringColor); mixv(s.upNextOn);
+  mixv(s.term); mixv(s.idleOn); mixv(s.vizSens); mixv(ringColorOf(s));
+  return h;
+}
+
+static void drawSettingsContent(Canvas &c, const UiState &s, int off, bool liveRows) {
   c.text(22, SET_TITLE_Y + off, "Settings", F_LARGE, C_WHITE);
   for (int g = 0; g < SET_NGROUPS; g++) {
     const SetGroup &G = SET_GROUPS[g];
     int hy = setGroupHeaderY(g) + off;
-    if (hy > SCR_H || hy + SET_HDR_H + G.count * SET_ROW_H < 0) continue;
+    if (hy > c.oy + c.h || hy + SET_HDR_H + G.count * SET_ROW_H < c.oy) continue;
     c.text(32, hy + 3, G.title, F_SMALL, C_APPLE_GREY2);
     int cy = hy + SET_HDR_H;
     c.fillRoundRect(SET_CARD_X, cy, SET_CARD_W, G.count * SET_ROW_H, 14, C_APPLE_CARD);
     for (int i = 0; i < G.count; i++) {
       int y = cy + i * SET_ROW_H;
-      drawSetRow(c, s, G.first + i, y);
+      if (liveRows || G.first + i != SR_STATUS) drawSetRow(c, s, G.first + i, y);
       if (i < G.count - 1) c.fillRect(32, y + SET_ROW_H, SET_CARD_X + SET_CARD_W - 32, 1, C_APPLE_SEP);
     }
+  }
+}
+
+static uint16_t *setPic = nullptr;     // the whole list, SCR_W x setContentH()
+static uint32_t setPicSig = 0;
+static bool setPicOk = false;
+static void settingsPicUpdate(const UiState &s) {
+  int H = setContentH();
+  if (!setPic) {
+#if defined(ARDUINO)
+    setPic = (uint16_t *)ps_malloc((size_t)SCR_W * H * 2);
+#else
+    setPic = (uint16_t *)malloc((size_t)SCR_W * H * 2);
+#endif
+    if (!setPic) return;
+  }
+  uint32_t sig = settingsSig(s);
+  if (setPicOk && sig == setPicSig) return;
+  Canvas t;
+  t.attach(setPic, SCR_W * H);
+  t.setArea(0, 0, SCR_W, H);
+  t.fillRect(0, 0, SCR_W, H, C_BLACK);
+  drawSettingsContent(t, s, 0, false);
+  setPicSig = sig;
+  setPicOk = true;
+}
+
+// redraw just one row of the stored list (sliders: only their own row changes)
+static void settingsPicRow(const UiState &s, int row) {
+  if (!setPic || !setPicOk) return;
+  int y = setRowY(row);
+  Canvas t;
+  t.attach(setPic + (size_t)y * SCR_W, SCR_W * SET_ROW_H);
+  t.setArea(0, y, SCR_W, SET_ROW_H);
+  t.fillRect(0, y, SCR_W, SET_ROW_H, C_BLACK);
+  for (int g = 0; g < SET_NGROUPS; g++) {      // the card behind it (clipped to this row: corners stay right)
+    const SetGroup &G = SET_GROUPS[g];
+    if (row < G.first || row >= G.first + G.count) continue;
+    int cy = setGroupHeaderY(g) + SET_HDR_H;
+    t.fillRoundRect(SET_CARD_X, cy, SET_CARD_W, G.count * SET_ROW_H, 14, C_APPLE_CARD);
+    if (row > G.first) t.fillRect(32, y, SET_CARD_X + SET_CARD_W - 32, 1, C_APPLE_SEP);
+  }
+  drawSetRow(t, s, row, y);
+  setPicSig = settingsSig(s);
+}
+
+static void renderSettings(Canvas &c, const UiState &s) {
+  int off = -s.setScroll;
+  settingsPicUpdate(s);
+  if (setPic && setPicOk) {
+    int H = setContentH();
+    for (int y = c.oy; y < c.oy + c.h; y++) {
+      int cy = y + s.setScroll;            // row of the stored picture
+      uint16_t *d = c.at(c.ox, y);
+      if (cy < 0 || cy >= H) { for (int x = 0; x < c.w; x++) d[x] = C_BLACK; continue; }
+      memcpy(d, setPic + (size_t)cy * SCR_W + c.ox, c.w * 2);
+    }
+    // the live row (visualizer status) is drawn fresh
+    int y = setRowY(SR_STATUS) + off;
+    if (y + SET_ROW_H > c.oy && y < c.oy + c.h) {
+      c.fillRect(SET_CARD_X, y + 1, SET_CARD_W, SET_ROW_H - 1, C_APPLE_CARD);
+      drawSetRow(c, s, SR_STATUS, y);
+    }
+  } else {
+    c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK);
+    drawSettingsContent(c, s, off, true);
   }
   // fixed bar behind the page dots
   c.fillRect(0, 0, SCR_W, TOP_H, C_BLACK);
   if (s.setScroll > 4) c.fillRect(0, TOP_H - 1, SCR_W, 1, C_APPLE_SEP);
   drawTopStrip(c, s, C_BLACK, true);
-  // scroll hint
-  int maxS = setMaxScroll();
-  if (s.setScroll > 0 && maxS > 0) {
-    int trackH = SCR_H - TOP_H - 16, thumbH = trackH * SCR_H / setContentH();
-    int ty = TOP_H + 8 + (trackH - thumbH) * s.setScroll / maxS;
-    c.fillRoundRect(SCR_W - 7, ty, 4, thumbH, 2, rgb(90, 90, 90));
-  }
+  drawListThumb(c, s.setScroll, setMaxScroll(), setContentH(), TOP_H, SCR_W - 7);
   drawToast(c, s);
 }
 
@@ -1321,10 +1513,10 @@ static void renderLocPicker(Canvas &c, const UiState &s) {
   bool index = s.locCount > LIST_INDEX_MIN;
   int rowRight = index ? LIST_INDEX_X - 8 : SCR_W - 16;
   char name[40];
-  for (int i = 0; i < PL_ROWS + 1; i++) {
-    int idx = s.locScroll + i;
-    if (idx >= s.locCount) break;
-    int y = PL_TOP + i * PL_ROW_H;
+  int first = s.locScroll > 0 ? s.locScroll / PL_ROW_H : 0;
+  for (int idx = first; idx < s.locCount; idx++) {
+    int y = PL_TOP + idx * PL_ROW_H - s.locScroll;
+    if (y >= SCR_H) break;
     const char *rest = locItem(s, idx, name, sizeof(name));
     bool near = rest[0] == '*';
     if (near) {
@@ -1335,8 +1527,15 @@ static void renderLocPicker(Canvas &c, const UiState &s) {
       c.textFit(22, y + 11, name, F_BODY, C_WHITE, rowRight - 50);
     }
     if (s.locType != 'Y' && !near) drawChevron(c, rowRight - 10, y + PL_ROW_H / 2, false, rgb(99, 99, 102));
-    if (i < PL_ROWS && idx < s.locCount - 1) c.fillRect(22, y + PL_ROW_H - 1, rowRight - 22, 1, C_APPLE_SEP);
+    if (idx < s.locCount - 1) c.fillRect(22, y + PL_ROW_H - 1, rowRight - 22, 1, C_APPLE_SEP);
   }
+  // header on top of the rows that scroll under it
+  c.fillRect(0, 0, SCR_W, PL_TOP - 4, C_BLACK);
+  if (s.locScroll > 2) c.fillRect(0, PL_TOP - 5, SCR_W, 1, C_APPLE_SEP);
+  if (s.locLevel > 0) drawChevron(c, 26, 40, true, C_APPLE_BLUE);
+  c.textFit(tx, 24, s.locTitle, F_TITLE, C_WHITE, CLOSE_CX - 30 - tx);
+  drawCloseButton(c);
+  if (!index) drawListThumb(c, s.locScroll, locMaxScroll(s), s.locCount * PL_ROW_H, PL_TOP, SCR_W - 8);
   if (index) {
     // A-Z index (every other letter shown; touch anywhere on it to jump)
     static const char *L = "ACEGIKMOQSUWY";
@@ -1367,11 +1566,53 @@ static void renderOta(Canvas &c, const UiState &s) {
   c.textCentered(SCR_W / 2, 194, "Keep it plugged in", F_BODY, C_APPLE_GREY2);
 }
 
+// Idle clock: big time, the date and the weather.
+static void drawIdleClock(Canvas &c, const UiState &s, uint8_t a) {
+  uint16_t white = mix565(C_BLACK, C_WHITE, a), grey = mix565(C_BLACK, C_APPLE_GREY2, a);
+  if (!s.timeValid) { c.textCentered(SCR_W / 2, 140, "--:--", F_TITLE, white); return; }
+  int64_t lt = s.utc + s.tzoff;
+  time_t tt = (time_t)lt;
+  struct tm tmv;
+  gmtime_r(&tt, &tmv);
+  char t[8], ap[4];
+  fmtClock(s, tmv.tm_hour, tmv.tm_min, t, ap);
+  int tw = c.textWidth(t, F_TEMP), aw = ap[0] ? c.textWidth(ap, F_TITLE) + 8 : 0;
+  int x = SCR_W / 2 - (tw + aw) / 2;
+  c.text(x, 78, t, F_TEMP, white);
+  if (ap[0]) c.text(x + tw + 8, 78 + F_TEMP.ascent - F_TITLE.ascent, ap, F_TITLE, grey);
+  static const char *WD[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+  static const char *MO[] = {"January", "February", "March", "April", "May", "June", "July", "August",
+                             "September", "October", "November", "December"};
+  char d[40];
+  snprintf(d, sizeof(d), "%s, %s %d", WD[tmv.tm_wday], MO[tmv.tm_mon], tmv.tm_mday);
+  c.textCentered(SCR_W / 2, 170, d, F_BODY, grey);
+  if (s.wx.valid) {
+    char w[16];
+    snprintf(w, sizeof(w), "%d", tempOut(s, s.wx.t));
+    const char *desc = wxText(s.wx.code, s.wx.day);
+    int ww = 40 + textDegWidth(c, w, F_TITLE) + 12 + c.textWidth(desc, F_BODY);
+    int wx0 = SCR_W / 2 - ww / 2;
+    if (a > 200) drawWxIcon(c, wx0 + 16, 236, 26, s.wx.code, s.wx.day);
+    int tx2 = wx0 + 40 + textDeg(c, wx0 + 40, 221, w, F_TITLE, white) + 12;
+    c.text(tx2, 228, desc, F_BODY, grey);
+  }
+}
+
 // Draw one page (used for page slides).
 static void renderPage(Canvas &c, const UiState &s, int page) {
   if (page == 0) {
     if (s.status[0]) renderStatus(c, s);
-    else renderNowPlaying(c, s);
+    else if (s.idleP >= 1) {
+      c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK);
+      drawTopStrip(c, s, C_BLACK, true);
+      drawIdleClock(c, s, 255);
+    } else {
+      renderNowPlaying(c, s);
+      if (s.idleP > 0) {
+        c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK, (uint8_t)(s.idleP * 255));
+        drawIdleClock(c, s, (uint8_t)(s.idleP * 255));
+      }
+    }
   } else if (page == 1) renderMap(c, s);
   else renderSettings(c, s);
 }

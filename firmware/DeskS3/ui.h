@@ -43,8 +43,13 @@ static const uint16_t TERM_FG = rgb(93, 255, 150);
 #define ART_Y (COVER_CY - COVER_R)
 #define RING_R0 78
 #define RING_LEN 34
-#define RING_N 72
-#define VIZ_BANDS 36      // levels from the PC; mirrored left/right to make 72 bars
+#define RING_N 48
+#define VIZ_BANDS 24      // levels from the PC; mirrored left/right to make 48 bars
+#define RING_OUT 120      // furthest a bar can reach (with the bass swell)
+#define RB_X0 (COVER_CX - RING_OUT)   // square that holds the ring
+#define RB_Y0 (COVER_CY - RING_OUT)
+#define RB_S (2 * RING_OUT)
+#define BAR_HW 2.3f       // half the bar width
 #define THUMB_CX 40       // where the cover shrinks to when lyrics are showing
 #define THUMB_CY 54
 #define THUMB_R 22
@@ -190,7 +195,9 @@ struct UiState {
   bool toastOn = false;
 
   // ---- Halo Now Playing ----
-  float ring[VIZ_BANDS];         // smoothed visualizer levels 0..1
+  float ring[VIZ_BANDS];         // smoothed visualizer levels 0..1 (what is drawn)
+  float kick = 0;                // bass-hit swell 0..1 (what is drawn)
+  uint32_t artGen = 0;           // goes up every time the cover changes
   bool vizLive = false;          // levels are arriving from the PC
   float vizT = 0;                // seconds of animation time (breathing / scope wobble)
   int ringColor = 0;             // 0 = auto (album), 1.. = fixed colours
@@ -416,19 +423,119 @@ static float ringLevel(const UiState &s, int k) {
   return 0.07f + 0.05f * (0.5f + 0.5f * sinf(s.vizT * 1.1f + k * 0.2f));   // calm breathing
 }
 
+// The ring is drawn from a table made once at start-up: every pixel that can belong to a bar,
+// which bar it belongs to, how far out it is and how much of it the bar covers sideways.
+// Drawing a frame is then just "is this pixel inside the bar's current length?" - fast.
+struct RingPx { uint8_t x, y, bar, along4, ac; };
+static RingPx *ringTab = nullptr;
+static uint16_t ringRow[RB_S + 1];
+static void buildRingTable() {
+  if (ringTab) return;
+  int n = 0;
+  for (int pass = 0; pass < 2; pass++) {
+    if (pass == 1) {
+#if defined(ARDUINO)
+      ringTab = (RingPx *)ps_malloc(n * sizeof(RingPx));
+#else
+      ringTab = (RingPx *)malloc(n * sizeof(RingPx));
+#endif
+      if (!ringTab) return;
+      n = 0;
+    }
+    const float step = 2 * (float)M_PI / RING_N;
+    for (int y = 0; y < RB_S; y++) {
+      if (pass == 1) ringRow[y] = n;
+      float dy = y + 0.5f - RING_OUT;
+      for (int x = 0; x < RB_S; x++) {
+        float dx = x + 0.5f - RING_OUT;
+        float r = sqrtf(dx * dx + dy * dy);
+        if (r < RING_R0 - 1 || r > RING_OUT) continue;
+        float rel = atan2f(dy, dx) - (float)M_PI / 2;
+        int i = (int)lroundf(rel / step);
+        float d = rel - i * step;
+        i = ((i % RING_N) + RING_N) % RING_N;
+        float perp = fabsf(r * sinf(d)), along = r * cosf(d) - RING_R0;
+        float ac = BAR_HW + 0.5f - perp;
+        if (ac <= 0 || along < -0.5f) continue;
+        if (ac > 1) ac = 1;
+        if (along < 0.5f) ac *= along + 0.5f;
+        if (pass == 1) {
+          RingPx &e = ringTab[n];
+          e.x = x; e.y = y; e.bar = i;
+          e.along4 = (uint8_t)fminf(255, fmaxf(0, along * 4));
+          e.ac = (uint8_t)(ac * 255);
+        }
+        n++;
+      }
+    }
+    if (pass == 1) ringRow[RB_S] = n;
+  }
+}
+
 static void drawRing(Canvas &c, const UiState &s, float fade, float alpha, float dip, uint16_t bg) {
   if (alpha <= 0.01f || fade >= 0.99f) return;
+  buildRingTable();
+  if (!ringTab) return;
+  int y0 = RB_Y0, y1 = RB_Y0 + RB_S, x0 = RB_X0, x1 = RB_X0 + RB_S;
+  if (!c.clip(x0, y0, x1, y1)) return;
   uint16_t col = ringColorOf(s);
+  int len4[RING_N];
+  uint16_t bc[RING_N];
+  uint8_t bop[RING_N];
+  float swell = s.kick * 7;
   for (int i = 0; i < RING_N; i++) {
     int k = i < RING_N / 2 ? i : RING_N - 1 - i;
     float v = ringLevel(s, k * VIZ_BANDS / (RING_N / 2));
-    float ang = (float)M_PI / 2 + (float)i / RING_N * 2 * (float)M_PI;
-    float ca = cosf(ang), sa = sinf(ang);
-    float r1 = RING_R0 + 2 + v * RING_LEN * (1 - fade) * dip;
-    float op = (0.35f + 0.65f * v) * (1 - fade) * alpha;
-    c.line(COVER_CX + ca * RING_R0, COVER_CY + sa * RING_R0, COVER_CX + ca * r1, COVER_CY + sa * r1, 3,
-           mix565(bg, col, (uint8_t)(op * 255)));
+    float len = (2 + v * RING_LEN * dip + swell * (0.4f + 0.6f * v)) * (1 - fade);
+    len4[i] = (int)(len * 4);
+    float op = fminf(1, 0.4f + 0.6f * v + 0.3f * s.kick) * (1 - fade) * alpha;
+    bop[i] = (uint8_t)(op * 255);
+    bc[i] = col;
   }
+  for (int y = y0; y < y1; y++) {
+    int ry = y - RB_Y0;
+    for (int j = ringRow[ry]; j < ringRow[ry + 1]; j++) {
+      const RingPx &e = ringTab[j];
+      int x = RB_X0 + e.x;
+      if (x < x0 || x >= x1) continue;
+      int t = (len4[e.bar] - e.along4) * 43 + 128;   // soft tip over ~1.5 px
+      if (t <= 0) continue;
+      if (t > 255) t = 255;
+      uint32_t a = (uint32_t)e.ac * t * bop[e.bar] >> 16;
+      if (a) c.blendPx(x, y, bc[e.bar], (uint8_t)a);
+    }
+  }
+}
+
+// The cover at rest (not turning or moving) is drawn once and then just copied each frame.
+static uint16_t *coverCache = nullptr;
+static uint32_t ccGen = 0xFFFFFFFF;
+static uint16_t ccBg = 0;
+static uint8_t ccDark = 255;
+static bool ccValid = false;
+#define CC_S (2 * COVER_R + 2)
+static void drawCoverCached(Canvas &c, const UiState &s, uint8_t dark, uint16_t bg) {
+  if (!coverCache) {
+#if defined(ARDUINO)
+    coverCache = (uint16_t *)ps_malloc(CC_S * CC_S * 2);
+#else
+    coverCache = (uint16_t *)malloc(CC_S * CC_S * 2);
+#endif
+    if (!coverCache) { drawCover(c, s.art, s.artValid, COVER_CX, COVER_CY, COVER_R, 0, 255, dark, bg); return; }
+  }
+  const int cx0 = COVER_CX - CC_S / 2, cy0 = COVER_CY - CC_S / 2;
+  if (s.artGen != ccGen || s.artValid != ccValid || bg != ccBg || dark != ccDark) {
+    Canvas t;
+    t.attach(coverCache, CC_S * CC_S);
+    t.setArea(cx0, cy0, CC_S, CC_S);
+    t.fillRect(cx0, cy0, CC_S, CC_S, bg);
+    drawCover(t, s.art, s.artValid, COVER_CX, COVER_CY, COVER_R, 0, 255, dark, bg);
+    ccGen = s.artGen; ccValid = s.artValid; ccBg = bg; ccDark = dark;
+  }
+  int x0 = cx0, y0 = cy0, x1 = cx0 + CC_S, y1 = cy0 + CC_S;
+  if (!c.clip(x0, y0, x1, y1)) return;
+  for (int y = y0; y < y1; y++)
+    memcpy(c.at(x0, y), coverCache + (y - cy0) * CC_S + (x0 - cx0), (x1 - x0) * 2);
 }
 
 // terminal mode: one glowing oscilloscope line around the cover
@@ -537,10 +644,18 @@ static void renderNowPlaying(Canvas &c, const UiState &s) {
   float dip = s.slide < 1 ? 0.35f + 0.65f * fabsf(2 * sk - 1) : 1;
   uint8_t dark = (uint8_t)(s.pausedLook * 90);
 
-  if (s.term) drawScope(c, s, ringFade, fadeAll, dip, bg);
-  else drawRing(c, s, ringFade, fadeAll, dip, bg);
+  bool atRest = s.lyrP <= 0 && s.fishP <= 0 && s.slide >= 1 && s.coverAngle == 0 && !s.coverScrub;
+  if (atRest) {
+    drawCoverCached(c, s, dark, bg);
+    if (s.term) drawScope(c, s, 0, 1, 1, bg);
+    else drawRing(c, s, 0, 1, 1, bg);
+  } else {
+    if (s.term) drawScope(c, s, ringFade, fadeAll, dip, bg);
+    else drawRing(c, s, ringFade, fadeAll, dip, bg);
+  }
   drawLyrics(c, s, clamp01((e - 0.45f) / 0.55f) * fadeAll);
-  if (s.slide < 1 && s.artOld) {
+  if (atRest) {
+  } else if (s.slide < 1 && s.artOld) {
     float off = s.slideDir * 150 * sk;
     drawCover(c, s.artOld, s.artOldValid, ccx + off, ccy, cr, 0, (uint8_t)((1 - sk) * 255 * fadeAll), dark, bg);
     drawCover(c, s.art, s.artValid, ccx - s.slideDir * 150 * (1 - sk), ccy, cr, s.coverAngle, (uint8_t)(sk * 255 * fadeAll), dark, bg);
@@ -1267,10 +1382,11 @@ static void renderSplash(Canvas &c, const UiState &s) {
   float p = clamp01(s.splash);
   const float cx = SCR_W / 2, cy = 136;
   c.fillCircle(cx, cy, 6 + 4 * easeOut(p / 0.3f), C_WHITE);
-  int shown = (int)(RING_N * clamp01(p / 0.7f));
+  const int SPL_N = 72;
+  int shown = (int)(SPL_N * clamp01(p / 0.7f));
   for (int i = 0; i < shown; i++) {
-    float ang = -(float)M_PI / 2 + (float)i / RING_N * 2 * (float)M_PI;
-    float grow = clamp01((p - (float)i / RING_N * 0.7f) / 0.25f);
+    float ang = -(float)M_PI / 2 + (float)i / SPL_N * 2 * (float)M_PI;
+    float grow = clamp01((p - (float)i / SPL_N * 0.7f) / 0.25f);
     float wave = 0.35f + 0.65f * (0.5f + 0.5f * sinf(i * 0.7f + p * 9));
     float r0 = 58, r1 = r0 + 2 + 26 * wave * easeOut(grow);
     c.line(cx + cosf(ang) * r0, cy + sinf(ang) * r0, cx + cosf(ang) * r1, cy + sinf(ang) * r1, 3,

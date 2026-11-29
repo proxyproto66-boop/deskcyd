@@ -19,7 +19,7 @@
 #define QSPI_D3    9
 #define TOUCH_SDA  38
 #define TOUCH_SCL  39
-#define TOUCH_RST  48
+#define TOUCH_RST  48      // also resets the screen (one chip does both)
 #define TOUCH_INT  47
 #define RGB_LED    40
 #define AMP_EN     1      // speaker amplifier, LOW = on
@@ -130,6 +130,15 @@ static void setInvert(bool on) { writeReg(on ? 0x21 : 0x20, NULL, 0); }
 static bool begin() {
   pinMode(LCD_BL, OUTPUT);
   digitalWrite(LCD_BL, LOW);
+  // The screen and touch are one chip with one reset line. Reset it FIRST, then set up
+  // the screen (the maker's LVGL demo does it in this order). Resetting later wipes the screen setup.
+  pinMode(TOUCH_RST, OUTPUT);
+  digitalWrite(TOUCH_RST, HIGH);
+  delay(10);
+  digitalWrite(TOUCH_RST, LOW);
+  delay(20);
+  digitalWrite(TOUCH_RST, HIGH);
+  delay(150);
   spi_bus_config_t bus = {};
   bus.data0_io_num = QSPI_D0;
   bus.data1_io_num = QSPI_D1;
@@ -181,6 +190,13 @@ static void queueChunk(int i, int pixels) {
 // The panel is portrait, so the rectangle is turned sideways on the way out.
 static void push(const uint16_t *src, int stride, int x, int y, int w, int h) {
   if (w <= 0 || h <= 0) return;
+  // the controller needs the panel column range (our y range) in steps of 4
+  int y0 = y & ~3, y1 = (y + h + 3) & ~3;
+  if (y1 > PANEL_W) y1 = PANEL_W;
+  if (y0 != y || y1 != y + h) {   // callers keep to steps of 4; anything else is skipped safely
+    Serial.printf("lcd::push unaligned y=%d h=%d\n", y, h);
+    return;
+  }
   if (!flipped) setWindow(PANEL_W - (y + h), x, PANEL_W - 1 - y, x + w - 1);
   else setWindow(y, PANEL_H - (x + w), y + h - 1, PANEL_H - 1 - x);
   int total = w * h, sent = 0, buf = 0, pending = 0;
@@ -260,11 +276,7 @@ static bool begin() {
   dc.scl_speed_hz = 400000;
   if (i2c_master_bus_add_device(i2cBus, &dc, &dev) != ESP_OK) return false;
   pinMode(TOUCH_INT, INPUT_PULLUP);
-  pinMode(TOUCH_RST, OUTPUT);
-  digitalWrite(TOUCH_RST, LOW);
-  delay(100);
-  digitalWrite(TOUCH_RST, HIGH);
-  delay(100);
+  // (no reset here: the reset line is shared with the screen, which lcd::begin already reset)
   uint8_t st = 0xFF;
   for (int i = 0; i < 100; i++) {          // wait until the touch controller is ready
     if (readReg(0x0001, &st, 1) && (st & 0x0F) == 0) break;

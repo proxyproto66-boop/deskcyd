@@ -87,6 +87,7 @@ state = {
     "lid": "", "fish": 0, "shuf": -1, "rep": -1, "vol": -1, "next": "",
 }
 lyrics = {"key": "", "id": "", "blob": {}}     # synced lyrics for the current song, per screen profile
+viz_sens = 1                                    # visualizer sensitivity from the screen: 0 calm, 1 normal, 2 wild
 viz_clients = {}                                # screen IP -> last time it asked for /api/now
 media = {p: {"art": b"", "text": b"", "aid": "", "tid": ""} for p in PROFILES}   # per screen size
 app_latest = 0            # newest PC app on the website
@@ -960,6 +961,24 @@ def lyrics_fetch(key, title, artist, album, dur):
 # =====================================================================
 # Visualizer: what the PC is playing -> 36 bar levels -> the screen, 30 times a second (UDP)
 # =====================================================================
+def _default_out_id():
+    """Windows' current default playback device (None if it can't be read)."""
+    try:
+        from comtypes import CoInitialize
+        CoInitialize()
+        from pycaw.pycaw import AudioUtilities
+        dev = AudioUtilities.GetSpeakers()
+        did = getattr(dev, "id", None)          # newer pycaw: a wrapper with .id
+        return did if did else dev.GetId()      # older pycaw: the raw device
+    except Exception:
+        return None
+
+
+# sensitivity presets: (how far a bar moves per "unusual" step, how much sudden rises add,
+#                       how big a bass jump counts as a hit (dB))
+VIZ_SENS = [(0.20, 0.28, 4.5), (0.30, 0.45, 3.0), (0.42, 0.65, 2.0)]
+
+
 def viz_thread():
     """Bars that react to the music, not just to loudness.
 
@@ -976,6 +995,7 @@ def viz_thread():
         return
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     N = 2048
+    last_err = last_dev = ""
     while True:
         p = stream = None
         try:
@@ -1010,7 +1030,12 @@ def viz_thread():
             warm = False                          # averages start from the music itself
             heard = 0
             last = time.time()
-            print("visualizer listening on:", spk["name"])
+            out_id = _default_out_id()
+            next_dev_check = time.time() + 3
+            last_audio = time.time()
+            if spk["name"] != last_dev:
+                print("visualizer listening on:", spk["name"])
+            last_dev = spk["name"]
             while True:
                 t0 = time.time()
                 dt = min(0.1, max(0.001, t0 - last))
@@ -1024,6 +1049,19 @@ def viz_thread():
                         x = x[: len(x) // ch * ch].reshape(-1, ch).mean(axis=1)
                     buf = np.concatenate([buf, x])[-N:]
                     got = len(x) > 0
+                if got:
+                    last_audio = t0
+                # the PC's sound moved to another device (headphones, sleep...): follow it
+                if t0 >= next_dev_check:
+                    next_dev_check = t0 + 3
+                    cur = _default_out_id()
+                    if cur and out_id and cur != out_id:
+                        raise RuntimeError("default audio output changed")
+                with lock:
+                    playing = bool(state.get("playing"))
+                    sens = VIZ_SENS[viz_sens]
+                if playing and t0 - last_audio > 5:
+                    raise RuntimeError("music is playing but no sound is arriving")
                 if not got:
                     buf = buf * 0.6        # nothing playing: let it fade
                 power = np.abs(np.fft.rfft(buf * win)) ** 2
@@ -1048,8 +1086,8 @@ def viz_thread():
                 a_fast = 1 - np.exp(-dt / 0.15)
                 z = (L - mean) / np.sqrt(np.maximum(var, 6.0))          # how unusual this moment is
                 onset = np.clip((L - fast) / 6.0, 0, 1)                 # a sudden rise
-                level = np.clip(0.30 + 0.30 * z + 0.45 * onset, 0, 1)
-                hit = float(np.clip((bl - bass_avg - 3.0) / 6.0, 0, 1))
+                level = np.clip(0.30 + sens[0] * z + sens[1] * onset, 0, 1)
+                hit = float(np.clip((bl - bass_avg - sens[2]) / 6.0, 0, 1))
                 if warm:
                     mean += (L - mean) * a_slow
                     var += ((L - mean) ** 2 - var) * a_var
@@ -1078,7 +1116,9 @@ def viz_thread():
                     time.sleep(0.2)
                 time.sleep(max(0.0, 1 / VIZ_HZ - (time.time() - t0)))
         except Exception as e:
-            print("visualizer restart:", e)
+            if str(e) != last_err:          # don't fill the log with the same line
+                print("visualizer restart:", e)
+            last_err = str(e)
         finally:
             try:
                 if stream:
@@ -1357,8 +1397,13 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/now":
             now = time.time()
             if dev == "s3":
+                global viz_sens
                 with lock:
                     viz_clients[self.client_address[0]] = now
+                    try:
+                        viz_sens = max(0, min(2, int(q.get("vs", [str(viz_sens)])[0])))
+                    except ValueError:
+                        pass
             tzoff = int(datetime.now().astimezone().utcoffset().total_seconds())
             with lock:
                 st = dict(state)

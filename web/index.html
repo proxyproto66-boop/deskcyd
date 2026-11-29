@@ -28,19 +28,23 @@
   <p class="sub">A desk controller for your Cheap Yellow Display &middot; version __VERSION__</p>
 
   <div class="step">
-    <h2><span class="num">1</span> Install on the CYD</h2>
-    <p>Plug the CYD into this computer with USB, then click Install and pick its port. Works in Chrome or Edge.</p>
-    <esp-web-install-button manifest="manifest.json">
-      <button slot="activate" class="btn">Install on CYD</button>
+    <h2><span class="num">1</span> Install on the screen</h2>
+    <p>Plug the screen into this computer with USB-C, then click Install and pick its port. Works in Chrome or Edge.</p>
+    <esp-web-install-button manifest="manifest-s3.json">
+      <button slot="activate" class="btn">Install on the 3.5-inch screen</button>
       <span slot="unsupported">This browser can't install. Open this page in Chrome or Edge.</span>
       <span slot="not-allowed">Open this page over https to install.</span>
     </esp-web-install-button>
-    <p class="note">No port shows up? Install the <a href="https://www.wch-ic.com/downloads/CH341SER_EXE.html">CH340 USB driver</a> and try again. Stuck on "connecting"? Hold the BOOT button on the back of the CYD.</p>
+    <p class="note">For the 3.5" ESP32-S3 display (ES3C35P). No port shows up or stuck on "connecting"? Hold the BOOT button, tap RESET, then let go of BOOT and try again.</p>
+    <p class="note" style="margin-top:14px">Old 2.8" CYD (stays on version 29):</p>
+    <esp-web-install-button manifest="manifest.json">
+      <button slot="activate" class="btn" style="background:#3a3a3c;color:#fff">Install on the CYD</button>
+    </esp-web-install-button>
   </div>
 
   <div class="step">
     <h2><span class="num">2</span> Connect it to Wi-Fi</h2>
-    <p>The CYD restarts and shows Wi-Fi setup steps. On your phone, join the <code>DeskCYD-Setup</code> Wi-Fi, tap <b>Configure WiFi</b>, choose your home network and enter its password. You only do this once.</p>
+    <p>The screen restarts and shows Wi-Fi setup steps. On your phone, join the <code>DeskCYD-Setup</code> Wi-Fi, tap <b>Configure WiFi</b>, choose your home network and enter its password. You only do this once.</p>
   </div>
 
   <div class="step">
@@ -53,14 +57,14 @@
     </ol>
   </div>
 
-  <p class="note">Play something on your PC and it shows up on the CYD. Your PC and the CYD need to be on the same Wi-Fi.
-  After this first install, updates arrive over Wi-Fi: the CYD shows an "Update" button when a new version is ready.</p>
+  <p class="note">Play something on your PC and it shows up on the screen. Your PC and the screen need to be on the same Wi-Fi.
+  After this first install, updates arrive over Wi-Fi: the screen shows an "Update" button when a new version is ready.</p>
 
   <p class="note">Map pictures: NASA Earth Observatory (Blue Marble, Black Marble). Weather: <a href="https://open-meteo.com/">Open-Meteo</a>. Cities: <a href="https://www.geonames.org/">GeoNames</a> (CC BY 4.0).</p>
 
   <div class="step">
     <h2>Something not working?</h2>
-    <p class="note">Install the earlier simple version (v9) instead. It only has the basic Now Playing screen.</p>
+    <p class="note">CYD only: install the earlier simple version (v9). It only has the basic Now Playing screen.</p>
     <esp-web-install-button manifest="manifest-fallback.json">
       <button slot="activate" class="btn" style="background:#3a3a3c;color:#fff">Install simple version</button>
     </esp-web-install-button>

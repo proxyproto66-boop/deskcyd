@@ -71,6 +71,7 @@ struct NetFlags {
   char pendTid[16] = "", pendAid[16] = "";
   uint32_t pendTextAt = 0;
   bool themeRefresh = false;   // text re-fetched for terminal mode: no slide animation
+  uint16_t netBg = 0x18E3, pendBg = 0x18E3;   // background colour: switches together with the text
   bool shrep = false, upnext = false;
   char lid[16] = "";           // lyrics id we have
 } nf;
@@ -482,6 +483,7 @@ bool fetchText(const char *tid) {
   Serial.printf("net: text %d bytes in %lu ms\n", n, millis() - t0);
   LOCK();
   nf.pendText = true;
+  nf.pendBg = nf.netBg;
   strcpy(nf.pendTid, tid);
   nf.pendTextAt = millis();
   UNLOCK();
@@ -641,7 +643,11 @@ void pollPC() {
   bool needLyr = strcmp(lid, nf.lid) != 0;
   ui.durMs = doc["dur_ms"] | 0;
   uint16_t bg = doc["bg"] | 0x18E3;
-  if (bg != ui.bg) { ui.bg = bg; nf.full = true; }
+  nf.netBg = bg;
+  // the text pictures are drawn on this colour: change it together with them, not before
+  if (bg != ui.bg && strcmp(tid, nf.tid) == 0 && !nf.pendText) { ui.bg = bg; nf.full = true; }
+  uint32_t lc = doc["lc"] | 0xFFFFFFu;
+  ui.lightRGB = lc;
   if (now > likeOverrideUntil) {
     int liked = doc["liked"] | -1;
     if (liked != ui.liked) { ui.liked = liked; nf.icons = true; }
@@ -1079,6 +1085,7 @@ void settingsTap(int x, int y) {
     case SR_ANIM: ui.anim = !ui.anim; prefs.putBool("anim", ui.anim); break;
     case SR_FLIP: ui.flipped = !ui.flipped; prefs.putBool("flip", ui.flipped); applyRotation(); break;
     case SR_GLOW: ui.glow = !ui.glow; prefs.putBool("glow", ui.glow); break;
+    case SR_LIGHTC: ui.lightMode = 1 - ui.lightMode; prefs.putInt("lmode", ui.lightMode); break;
     case SR_DIM: ui.dimOn = !ui.dimOn; prefs.putBool("dim", ui.dimOn); break;
     case SR_NIGHT: ui.nightOn = !ui.nightOn; prefs.putBool("night", ui.nightOn); break;
     case SR_NSTART: case SR_NEND: {
@@ -1638,8 +1645,13 @@ void updateGlow(uint32_t now) {
   if (!ui.glow || !ui.active || ui.status[0] || dimmed) {
     glow::target(0, 0, 0);
   } else {
-    uint16_t c = ui.term ? TERM_FG : ringColorOf(ui);
-    float r = ((c >> 11) & 31) / 31.0f, g = ((c >> 5) & 63) / 63.0f, b = (c & 31) / 31.0f;
+    float r, g, b;
+    if (ui.lightMode == 0) {                // the cover's strongest colour (picked by the PC)
+      r = ((ui.lightRGB >> 16) & 255) / 255.0f; g = ((ui.lightRGB >> 8) & 255) / 255.0f; b = (ui.lightRGB & 255) / 255.0f;
+    } else {                                // same as the ring
+      uint16_t c = ui.term ? TERM_FG : ringColorOf(ui);
+      r = ((c >> 11) & 31) / 31.0f; g = ((c >> 5) & 63) / 63.0f; b = (c & 31) / 31.0f;
+    }
     float m = max(r, max(g, b));
     if (m < 0.01f) { r = g = b = 1; m = 1; }
     const float SOFT = 26;                  // brightest channel (0..255): a gentle glow
@@ -1713,6 +1725,7 @@ void commitSong(uint32_t now) {
     TextImg *live[4] = {&ui.t1, &ui.t2, &ui.ar, &ui.al};
     for (int i = 0; i < 4; i++) { TextImg t = *live[i]; *live[i] = stText[i]; stText[i] = t; }
     strcpy(nf.tid, nf.pendTid);
+    ui.bg = nf.pendBg;
     nf.pendText = false;
     nf.themeRefresh = false;
     if (nf.pendArt) {
@@ -1739,7 +1752,7 @@ void commitSong(uint32_t now) {
 uint32_t lastHalo = 0, lastLeftDraw = 0;
 void animateHalo(uint32_t now) {
   float dt = lastHalo ? (now - lastHalo) / 1000.0f : 0;
-  if (dt > 0.1f) dt = 0.1f;
+  if (dt > 0.1f) dt = 0.1f;   // after a long pause, animations just continue (no jump)
   lastHalo = now;
   bool dirty = false;      // the whole left side must be drawn again
   bool boxDirty = false;   // only the ring square (ring, cover at rest, heart)
@@ -1789,8 +1802,13 @@ void animateHalo(uint32_t now) {
   if (lyrDirty && !lyrSteady) dirty = true;
   // cover springs back upright a second after it is let go (with a little bounce)
   if (!ui.coverScrub && (ui.coverAngle != 0 || coverVel != 0) && now - coverReleasedAt > 1000) {
-    coverVel += (-90 * ui.coverAngle - 11 * coverVel) * dt;
-    ui.coverAngle += coverVel * dt;
+    int steps = (int)ceilf(dt / 0.008f);
+    for (int st = 0; st < steps; st++) {      // small steps: stays smooth even after a stall
+      float h = dt / steps;
+      coverVel += (-90 * ui.coverAngle - 11 * coverVel) * h;
+      ui.coverAngle += coverVel * h;
+    }
+    if (!isfinite(ui.coverAngle) || !isfinite(coverVel)) { ui.coverAngle = 0; coverVel = 0; }
     if (fabsf(ui.coverAngle) < 0.05f && fabsf(coverVel) < 0.5f) { ui.coverAngle = 0; coverVel = 0; }
     dirty = true;
   }
@@ -1851,9 +1869,18 @@ void animateHalo(uint32_t now) {
   for (int i = 0; i < 5; i++) {
     float target = ui.pressed == i ? 0.86f : 1.0f;
     float x = ui.pressK[i], v = pressVel[i];
+    if (!isfinite(x) || !isfinite(v)) { x = 1; v = 0; }      // never let a button vanish
     if (fabsf(x - target) < 0.002f && fabsf(v) < 0.01f) { ui.pressK[i] = target; pressVel[i] = 0; continue; }
-    v += (900 * (target - x) - 26 * v) * dt;
-    x += v * dt;
+    // small steps (a big jump after a stall used to blow this up: giant white / missing buttons)
+    int steps = (int)ceilf(dt / 0.004f);
+    for (int st = 0; st < steps; st++) {
+      float h = dt / steps;
+      v += (900 * (target - x) - 26 * v) * h;
+      x += v * h;
+    }
+    if (!isfinite(x) || !isfinite(v)) { x = target; v = 0; }
+    if (x < 0.8f) { x = 0.8f; if (v < 0) v = 0; }
+    if (x > 1.1f) { x = 1.1f; if (v > 0) v = 0; }
     ui.pressK[i] = x; pressVel[i] = v;
     if (i < 3) pressMoving = true; else iconMoving = true;
   }
@@ -2172,6 +2199,7 @@ void setup() {
   ui.chirpVol = prefs.getInt("chirp", 30);
   ui.ringColor = prefs.getInt("ring", 0) % RING_COLORS;
   ui.vizSens = constrain(prefs.getInt("vsens", 1), 0, 2);
+  ui.lightMode = constrain(prefs.getInt("lmode", 0), 0, 1);
   ui.idleOn = prefs.getBool("idle", false);
   ui.upNextOn = prefs.getBool("upnx", true);
   ui.term = prefs.getBool("term", false);

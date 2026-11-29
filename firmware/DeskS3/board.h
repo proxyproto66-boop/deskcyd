@@ -377,7 +377,10 @@ static void soundTask(void *) {
     int vol = playVol;
     if (vol <= 0) continue;
     // a soft "tick": a short high tone that dies away quickly
-    float amp = 9000.0f * (vol / 100.0f) * (vol / 100.0f);
+    // the old loudest setting is now the middle of the slider; the top is as loud as the
+    // speaker can go without distorting (16-bit samples top out at 32767)
+    float amp = 9000.0f * powf(vol / 50.0f, 1.86f);
+    if (amp > 32000.0f) amp = 32000.0f;
     for (int i = 0; i < N; i++) {
       float t = i / (float)RATE;
       float env = expf(-t * 260.0f) * (i < 16 ? i / 16.0f : 1.0f);

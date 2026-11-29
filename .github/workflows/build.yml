@@ -23,6 +23,7 @@ env:
 
 jobs:
   firmware:
+    # The 3.5" ESP32-S3 screen. (The CYD stays on its last version, v29.)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,51 +32,52 @@ jobs:
         run: |
           arduino-cli core update-index --additional-urls "$ESP32_URL"
           arduino-cli core install esp32:esp32 --additional-urls "$ESP32_URL"
-          arduino-cli lib install "GFX Library for Arduino" XPT2046_Touchscreen ArduinoJson WiFiManager
+          arduino-cli lib install ArduinoJson WiFiManager
       - name: Generate fonts, map pictures and set version
         run: |
           pip install pillow
           curl -sSL -o Figtree.ttf "$FIGTREE_URL"
-          python tools/make_fonts.py Figtree.ttf firmware/DeskCYD/fonts.h
+          python tools/make_fonts.py Figtree.ttf firmware/DeskS3/fonts.h s3
           curl -fsSL --retry 3 -o day.jpg "$NASA_DAY_URL"
           curl -fsSL --retry 3 -o night.jpg "$NASA_NIGHT_URL"
-          python tools/make_map.py day.jpg night.jpg firmware/DeskCYD/mapdata.h preview
-          sed -i "s/^#define FW_VERSION 0$/#define FW_VERSION ${GITHUB_RUN_NUMBER}/" firmware/DeskCYD/DeskCYD.ino
-          grep -n "define FW_VERSION" firmware/DeskCYD/DeskCYD.ino
+          python tools/make_map.py day.jpg night.jpg firmware/DeskS3/mapdata.h preview 480x320
+          sed -i "s/^#define FW_VERSION 0$/#define FW_VERSION ${GITHUB_RUN_NUMBER}/" firmware/DeskS3/DeskS3.ino
+          grep -n "define FW_VERSION" firmware/DeskS3/DeskS3.ino
       - name: Compile
         run: |
-          arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs \
-            --additional-urls "$ESP32_URL" --output-dir build firmware/DeskCYD
+          arduino-cli compile \
+            --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,PartitionScheme=app3M_fat9M_16MB,CDCOnBoot=cdc" \
+            --additional-urls "$ESP32_URL" --output-dir build firmware/DeskS3
           ls -la build
       - name: Make single flashable image
         run: |
-          if [ -f build/DeskCYD.ino.merged.bin ]; then
-            cp build/DeskCYD.ino.merged.bin DeskCYD.bin
+          if [ -f build/DeskS3.ino.merged.bin ]; then
+            cp build/DeskS3.ino.merged.bin DeskS3.bin
           else
             pip install esptool
             BOOT_APP0=$(find ~/.arduino15 -name boot_app0.bin | head -1)
-            python -m esptool --chip esp32 merge_bin -o DeskCYD.bin \
-              --flash_mode dio --flash_freq 40m --flash_size 4MB \
-              0x1000 build/DeskCYD.ino.bootloader.bin \
-              0x8000 build/DeskCYD.ino.partitions.bin \
+            python -m esptool --chip esp32s3 merge_bin -o DeskS3.bin \
+              --flash_mode dio --flash_freq 80m --flash_size 16MB \
+              0x0 build/DeskS3.ino.bootloader.bin \
+              0x8000 build/DeskS3.ino.partitions.bin \
               0xe000 "$BOOT_APP0" \
-              0x10000 build/DeskCYD.ino.bin
+              0x10000 build/DeskS3.ino.bin
           fi
-          cp build/DeskCYD.ino.bin DeskCYD-app.bin
-          ls -la DeskCYD-app.bin
+          cp build/DeskS3.ino.bin DeskS3-app.bin
+          ls -la DeskS3.bin DeskS3-app.bin
       - name: Draw page previews (same layout code, run on the PC)
         run: |
-          cd tools/preview
-          cp ../../firmware/DeskCYD/{canvas.h,ui.h,fonts.h,mapdata.h} .
+          cd tools/preview_s3
+          cp ../../firmware/DeskS3/{canvas.h,ui.h,fonts.h,mapdata.h} .
           g++ -O2 -I. preview.cpp -o preview && ./preview
-          python -c "import glob; from PIL import Image; [Image.open(f).resize((640, 480), Image.NEAREST).save('../../preview/' + f[:-4] + '.png') for f in glob.glob('*.ppm')]"
+          python -c "import glob; from PIL import Image; [Image.open(f).save('../../preview/' + f[:-4] + '.png') for f in glob.glob('*.ppm')]"
           ls -la ../../preview
       - uses: actions/upload-artifact@v4
         with:
           name: firmware
           path: |
-            DeskCYD.bin
-            DeskCYD-app.bin
+            DeskS3.bin
+            DeskS3-app.bin
             preview/*.png
 
   pc-app:
@@ -117,18 +119,22 @@ jobs:
         run: |
           mkdir site
           cp web/* site/
-          cp dl/firmware/DeskCYD.bin dl/firmware/DeskCYD-app.bin site/
+          cp dl/firmware/DeskS3.bin dl/firmware/DeskS3-app.bin site/
           cp dl/pc-app/DeskCYD.exe site/
           mkdir -p site/preview && cp dl/firmware/preview/*.png site/preview/
-          echo "{\"version\": ${GITHUB_RUN_NUMBER}}" > site/version.json
-          # keep the last known-good simple version (v9) available as a fallback
           LIVE=https://proxyproto66-boop.github.io/deskcyd
+          # the CYD stays on v29: carry its files over from the live site
+          curl -sfL -o site/DeskCYD.bin "$LIVE/DeskCYD.bin"
+          curl -sfL -o site/DeskCYD-app.bin "$LIVE/DeskCYD-app.bin"
+          echo "{\"version\": ${GITHUB_RUN_NUMBER}, \"app\": ${GITHUB_RUN_NUMBER}, \"s3\": ${GITHUB_RUN_NUMBER}, \"cyd\": 29}" > site/version.json
+          cat site/version.json
+          # keep the last known-good simple version (v9) available as a fallback
           if curl -sfL -o site/DeskCYD-fallback.bin "$LIVE/DeskCYD-fallback.bin"; then
             echo "kept existing fallback"
           else
             curl -sfL -o site/DeskCYD-fallback.bin "$LIVE/DeskCYD.bin" && echo "saved current live build as fallback"
           fi
-          sed -i "s/__VERSION__/${GITHUB_RUN_NUMBER}/g" site/manifest.json site/index.html
+          sed -i "s/__VERSION__/${GITHUB_RUN_NUMBER}/g" site/manifest-s3.json site/index.html
           ls -la site
       - uses: actions/upload-pages-artifact@v4
         with:

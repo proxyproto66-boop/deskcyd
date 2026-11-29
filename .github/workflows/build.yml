@@ -68,7 +68,7 @@ jobs:
       - name: Draw page previews (same layout code, run on the PC)
         run: |
           cd tools/preview_s3
-          cp ../../firmware/DeskS3/{canvas.h,ui.h,fonts.h,mapdata.h} .
+          cp ../../firmware/DeskS3/{canvas.h,ui.h,fish.h,fonts.h,mapdata.h} .
           g++ -O2 -I. preview.cpp -o preview && ./preview
           python -c "import glob; from PIL import Image; [Image.open(f).save('../../preview/' + f[:-4] + '.png') for f in glob.glob('*.ppm')]"
           ls -la ../../preview
@@ -88,11 +88,12 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install packages
-        run: pip install winsdk pillow pystray pyinstaller
+        run: pip install winsdk pillow pystray pyinstaller numpy pyaudiowpatch pycaw comtypes
       - name: Font and version
         shell: bash
         run: |
           curl -sSL -o pc/Figtree.ttf "$FIGTREE_URL"
+          curl -fsSL --retry 3 -o pc/VT323.ttf "https://raw.githubusercontent.com/google/fonts/main/ofl/vt323/VT323-Regular.ttf"
           curl -fsSL --retry 3 -o cities15000.zip "$GEONAMES/cities15000.zip"
           curl -fsSL --retry 3 -o admin1CodesASCII.txt "$GEONAMES/admin1CodesASCII.txt"
           curl -fsSL --retry 3 -o countryInfo.txt "$GEONAMES/countryInfo.txt"
@@ -101,7 +102,7 @@ jobs:
           sed -i "s/^APP_VERSION = 0 /APP_VERSION = ${GITHUB_RUN_NUMBER} /" pc/deskcyd.py
           grep -n "^APP_VERSION" pc/deskcyd.py
       - name: Build DeskCYD.exe
-        run: pyinstaller --onefile --noconsole --name DeskCYD --hidden-import pystray._win32 --add-data "pc/Figtree.ttf;." --add-data "pc/cities.json.gz;." pc/deskcyd.py
+        run: pyinstaller --onefile --noconsole --name DeskCYD --hidden-import pystray._win32 --add-data "pc/Figtree.ttf;." --add-data "pc/cities.json.gz;." --add-data "pc/VT323.ttf;." --collect-all pyaudiowpatch --collect-submodules comtypes --collect-submodules pycaw pc/deskcyd.py
       - uses: actions/upload-artifact@v4
         with:
           name: pc-app

@@ -167,7 +167,8 @@ struct Canvas {
   }
 
   // anti-aliased filled triangle (any winding)
-  void fillTri(float x0f, float y0f, float x1f, float y1f, float x2f, float y2f, uint16_t c) {
+  // bias: 0.5 = exact edges; a little more closes hairline gaps between neighbouring facets
+  void fillTri(float x0f, float y0f, float x1f, float y1f, float x2f, float y2f, uint16_t c, float bias = 0.5f) {
     float area = (x1f - x0f) * (y2f - y0f) - (y1f - y0f) * (x2f - x0f);
     if (area < 0) { float t = x1f; x1f = x2f; x2f = t; t = y1f; y1f = y2f; y2f = t; }
     int bx0 = (int)floorf(fminf(x0f, fminf(x1f, x2f))) - 1, by0 = (int)floorf(fminf(y0f, fminf(y1f, y2f))) - 1;
@@ -188,7 +189,7 @@ struct Canvas {
           float d = ((px - ex[i]) * nx[i] + (py - ey[i]) * ny[i]) / nl[i];
           if (d < m) m = d;
         }
-        float a = m + 0.5f;
+        float a = m + bias;
         if (a <= 0) continue;
         blendPx(x, y, c, a >= 1 ? 255 : (uint8_t)(a * 255));
       }

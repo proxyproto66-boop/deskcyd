@@ -84,7 +84,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install packages
-        run: pip install winsdk pillow pystray pyinstaller numpy pyaudiowpatch pycaw comtypes psutil nvidia-ml-py python-kasa
+        run: pip install winsdk pillow pystray pyinstaller numpy pyaudiowpatch pycaw comtypes psutil nvidia-ml-py python-kasa onnxruntime
       - name: Font and version
         shell: bash
         run: |
@@ -93,6 +93,12 @@ jobs:
           # speech-to-text engine for voice commands (whisper.cpp, runs offline on the PC)
           curl -fsSL --retry 3 -o whisper.zip "https://github.com/ggml-org/whisper.cpp/releases/download/v1.8.2/whisper-bin-x64.zip"
           python -c "import zipfile,os,shutil; zipfile.ZipFile('whisper.zip').extractall('wtmp'); p=[r for r,d,f in os.walk('wtmp') if 'whisper-cli.exe' in f][0]; shutil.copytree(p,'pc/whisper'); print(os.listdir('pc/whisper'))"
+          # wake word models (openWakeWord, run offline on the PC)
+          mkdir -p pc/wake
+          for m in melspectrogram embedding_model hey_jarvis_v0.1; do
+            curl -fsSL --retry 3 -o "pc/wake/$m.onnx" "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/$m.onnx"
+          done
+          ls -la pc/wake
           curl -fsSL --retry 3 -o cities15000.zip "$GEONAMES/cities15000.zip"
           curl -fsSL --retry 3 -o admin1CodesASCII.txt "$GEONAMES/admin1CodesASCII.txt"
           curl -fsSL --retry 3 -o countryInfo.txt "$GEONAMES/countryInfo.txt"
@@ -101,7 +107,19 @@ jobs:
           sed -i "s/^APP_VERSION = 0 /APP_VERSION = ${GITHUB_RUN_NUMBER} /" pc/deskcyd.py
           grep -n "^APP_VERSION" pc/deskcyd.py
       - name: Build DeskCYD.exe
-        run: pyinstaller --onefile --noconsole --name DeskCYD --hidden-import pystray._win32 --add-data "pc/Figtree.ttf;." --add-data "pc/cities.json.gz;." --add-data "pc/VT323.ttf;." --collect-all pyaudiowpatch --collect-submodules comtypes --collect-submodules pycaw --collect-all kasa --hidden-import pynvml --hidden-import psutil --add-data "pc/whisper;whisper" pc/deskcyd.py
+        run: pyinstaller --onefile --noconsole --name DeskCYD --hidden-import pystray._win32 --add-data "pc/Figtree.ttf;." --add-data "pc/cities.json.gz;." --add-data "pc/VT323.ttf;." --collect-all pyaudiowpatch --collect-submodules comtypes --collect-submodules pycaw --collect-all kasa --hidden-import pynvml --hidden-import psutil --add-data "pc/whisper;whisper" --add-data "pc/wake;wake" --hidden-import onnxruntime --collect-binaries onnxruntime pc/deskcyd.py
+      - name: Wake word self-test
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Speech
+          $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+          $fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
+          $s.SetOutputToWaveFile("$pwd\wake_yes.wav", $fmt); $s.Speak("Hey Jarvis, turn the lights blue."); $s.SetOutputToNull()
+          $s.SetOutputToWaveFile("$pwd\wake_no.wav", $fmt); $s.Speak("Hello there, what is the weather like today?"); $s.SetOutputToNull()
+          $s.Dispose()
+          pip install openwakeword
+          python tools/wake_test.py wake_yes.wav wake_no.wav
       - uses: actions/upload-artifact@v4
         with:
           name: pc-app

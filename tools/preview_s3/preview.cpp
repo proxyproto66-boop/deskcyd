@@ -160,11 +160,15 @@ int main() {
     ctl.panel = 5;
     renderScreen(c, s); save(c, "control-pcstats.ppm");
     ctl.panel = 0;
-    s.voice = 1; s.micLevel = 0.6f;
+    s.voice = 1; s.micLevel = 0.6f; s.voiceNow = 1234; s.orbA = 0.8f; s.voiceWake = true;
+    renderScreen(c, s); save(c, "voice-listening0.ppm");
+    strcpy(s.heard, "Turn the lights blue and set a timer for ten minutes please");
     renderScreen(c, s); save(c, "voice-listening.ppm");
+    s.voice = 2; s.micLevel = 0;
+    renderScreen(c, s); save(c, "voice-thinking.ppm");
     s.voice = 3; strcpy(s.heard, "Turn the lights blue."); strcpy(s.voiceMsg, "Lights blue");
     renderScreen(c, s); save(c, "voice-result.ppm");
-    s.voice = 0;
+    s.voice = 0; s.heard[0] = 0; s.voiceWake = false;
   }
   // icon sheet: every icon on one page
   ctl.n = IC_COUNT > 12 ? 12 : IC_COUNT;

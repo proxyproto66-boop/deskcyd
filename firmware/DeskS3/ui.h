@@ -191,6 +191,9 @@ struct UiState {
   uint32_t artOldGen = 0;        // artGen of the cover in artOld (for the slide)
   int vizSens = 1;               // visualizer feel: 0 calm, 1 normal, 2 wild
   uint32_t lightRGB = 0xFFFFFF;  // the cover's strongest colour (for the RGB light)
+  uint32_t lightRGB2 = 0xFFD9A8; // a second strong colour from the cover (lights flash toward it)
+  bool dbOn = true;              // decibel meter on Now Playing
+  float db = -60;                // music loudness, dB (0 = loudest possible)
   int lightMode = 0;             // RGB light: 0 album colour, 1 same as the ring
   int fps = 0;                   // last measured frame rate (Settings > About)
   bool idleOn = false;           // idle clock setting
@@ -683,10 +686,29 @@ static void drawLyrics(Canvas &c, const UiState &s, float opacity, uint32_t flat
   }
 }
 
+// Decibel meter (top left): how loud the music is, 0 dB = the loudest the PC can send.
+#define DB_X 16
+#define DB_W 58
+static void drawDbMeter(Canvas &c, const UiState &s, uint16_t bg) {
+  if (!s.dbOn || !s.vizLive) return;
+  float f = (s.db + 60) / 60;
+  if (f < 0) f = 0;
+  if (f > 1) f = 1;
+  uint16_t track = mix565(bg, C_WHITE, 60);
+  c.fillRoundRect(DB_X, 14, DB_W, 5, 2.5f, track);
+  uint16_t col = s.db > -3 ? rgb(255, 90, 80) : s.db > -12 ? C_APPLE_YELLOW : C_SPOTIFY_GREEN;
+  if (s.term) col = TERM_FG;
+  if (f > 0.02f) c.fillRoundRect(DB_X, 14, (int)(DB_W * f) < 5 ? 5 : (int)(DB_W * f), 5, 2.5f, col);
+  char t[12];
+  snprintf(t, sizeof(t), "%d dB", (int)lroundf(s.db));
+  c.text(DB_X + DB_W + 8, 7, t, F_SUB, mix565(bg, C_WHITE, 200));
+}
+
 static void renderNowPlaying(Canvas &c, const UiState &s) {
   uint16_t bg = s.term ? TERM_BG : s.bg;
   c.fillRect(c.ox, c.oy, c.w, c.h, bg);
   drawTopStrip(c, s, bg, false);
+  if (s.active) drawDbMeter(c, s, bg);
 
   if (!s.active) {
     c.textCentered(SCR_W / 2, 124, "Nothing playing", F_TITLE, C_WHITE);
@@ -981,7 +1003,7 @@ static void drawWxIcon(Canvas &c, float cx, float cy, float size, int code, bool
 // ---------------- Settings (Apple style) ----------------
 enum SetRow { SR_LOCATION, SR_UNITS, SR_24H, SR_LANG,
               SR_INVERT, SR_ANIM, SR_FLIP, SR_DIM, SR_DIMMIN, SR_NIGHT, SR_NSTART, SR_NEND, SR_IDLE,
-              SR_RING, SR_SENS, SR_UPNEXT, SR_TERM,
+              SR_RING, SR_SENS, SR_UPNEXT, SR_TERM, SR_DB,
               SR_GLOW, SR_LIGHTC, SR_CHIRP, SR_FIRMWARE, SR_APP, SR_STATUS, SR_WIFI, SR_COUNT,
               SR_ABRI };   // (no light sensor on this board, so no Auto-Brightness row)
 struct SetGroup { const char *title; int first, count; };
@@ -989,7 +1011,7 @@ static const SetGroup SET_GROUPS[] = {
   {"WEATHER & TIME", SR_LOCATION, 3},
   {"GENERAL", SR_LANG, 1},
   {"DISPLAY", SR_INVERT, 9},
-  {"NOW PLAYING", SR_RING, 4},
+  {"NOW PLAYING", SR_RING, 5},
   {"SOUND & LIGHT", SR_GLOW, 3},
   {"ABOUT", SR_FIRMWARE, 4},
 };
@@ -1085,6 +1107,7 @@ static void drawSetRow(Canvas &c, const UiState &s, int row, int y) {
     case SR_RING: label = "Ring color"; break;
     case SR_UPNEXT: label = "Up Next"; break;
     case SR_TERM: label = "Terminal mode"; break;
+    case SR_DB: label = "Decibel meter"; break;
     case SR_IDLE: label = "Idle clock"; break;
     case SR_SENS: label = "Visualizer feel"; break;
     case SR_STATUS: label = "Visualizer"; break;
@@ -1136,6 +1159,7 @@ static void drawSetRow(Canvas &c, const UiState &s, int row, int y) {
     }
     case SR_UPNEXT: drawToggle(c, SET_TOGGLE_X, y + 6, s.upNextOn); break;
     case SR_TERM: drawToggle(c, SET_TOGGLE_X, y + 6, s.term); break;
+    case SR_DB: drawToggle(c, SET_TOGGLE_X, y + 6, s.dbOn); break;
     case SR_IDLE: drawToggle(c, SET_TOGGLE_X, y + 6, s.idleOn); break;
     case SR_SENS: {
       static const char *SN[] = {"Calm", "Normal", "Wild"};
@@ -1188,7 +1212,7 @@ static uint32_t settingsSig(const UiState &s) {
   mixs(s.locName); mixv(s.fw); mixv(s.fwLatest); mixv(s.appVer); mixv(s.fwReady); mixs(s.ssid);
   mixv(s.invert); mixv(s.anim); mixv(s.flipped); mixv(s.otaProgress); mixv(s.dimOn); mixv(s.dimMin);
   mixv(s.nightOn); mixv(s.nightStart); mixv(s.nightEnd); mixv(s.ringColor); mixv(s.upNextOn);
-  mixv(s.term); mixv(s.idleOn); mixv(s.vizSens); mixv(s.lightMode); mixv(ringColorOf(s));
+  mixv(s.term); mixv(s.dbOn); mixv(s.idleOn); mixv(s.vizSens); mixv(s.lightMode); mixv(ringColorOf(s));
   return h;
 }
 

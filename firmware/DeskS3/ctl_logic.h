@@ -131,19 +131,34 @@ void govService(uint32_t now) {
     if (ctl.drag >= 2) govBri(ctl.drag - 2, ctl.b[ctl.drag - 2].bri);
     else for (int i = 0; i < ctl.nb; i++) govBri(i, ctl.gBri);
   }
-  // follow the music: the cover's colour, brighter on every bass hit
-  // (paused: the plain cover colour)
+  // follow the music: the cover's colour, flashing bright (and toward the cover's second colour)
+  // the moment a bass hit arrives, then falling back to a dim glow
   bool follow = ctl.follow && ui.active && ctlAnyOn();
-  ctl.kickS = max(vizKick, ctl.kickS * 0.82f);
-  if (follow && now - govSyncAt > 140) {
-    govSyncAt = now;
-    float k = ui.playing && ui.vizLive ? 0.35f + 0.65f * ctl.kickS : 1;
-    uint32_t c = ui.lightRGB;
-    int r = (int)(((c >> 16) & 255) * k), g = (int)(((c >> 8) & 255) * k), b = (int)((c & 255) * k);
-    uint32_t v = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
-    if (v != govLastSent) {
-      govLastSent = v;
-      for (int i = 0; i < ctl.nb; i++) if (ctl.b[i].on) { govColorRaw(i, v, 0); ctl.b[i].rgb = c; }
+  static uint32_t lastT = 0;
+  static float lastKick = 0;
+  float dt = lastT ? (now - lastT) / 1000.0f : 0;
+  lastT = now;
+  bool live = ui.playing && ui.vizLive;
+  bool onset = live && vizKick > 0.35f && vizKick > lastKick + 0.18f;
+  lastKick = vizKick;
+  if (onset) ctl.kickS = 1;
+  else ctl.kickS = max(live ? vizKick * 0.9f : 0.0f, ctl.kickS * expf(-dt / 0.16f));
+  if (follow) {
+    bool busy = ctl.kickS > 0.12f;
+    uint32_t gap = onset ? 0 : busy ? 66 : 500;
+    if (now - govSyncAt >= gap) {
+      float lvl = live ? 0.12f + 0.88f * ctl.kickS : 1;
+      float push = live ? 0.55f * ctl.kickS : 0;         // toward the second colour on hits
+      uint32_t c1 = ui.lightRGB, c2 = ui.lightRGB2;
+      float r = (((c1 >> 16) & 255) * (1 - push) + ((c2 >> 16) & 255) * push) * lvl;
+      float g = (((c1 >> 8) & 255) * (1 - push) + ((c2 >> 8) & 255) * push) * lvl;
+      float b = ((c1 & 255) * (1 - push) + (c2 & 255) * push) * lvl;
+      uint32_t v = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+      if (v != govLastSent) {
+        govSyncAt = now;
+        govLastSent = v;
+        for (int i = 0; i < ctl.nb; i++) if (ctl.b[i].on) { govColorRaw(i, v, 0); ctl.b[i].rgb = c1; }
+      }
     }
   }
 }
@@ -256,10 +271,21 @@ void ctlSetBriFromX(int x) {
   govBriDirty = true;
 }
 
+int rkHit(int x, int y);
+void rkSend(int hit);
+
 void ctlTouchDown(int x, int y) {
   ctl.swiped = false;
   ctl.drag = 0;
   if (ctl.pairState || ctl.confirm >= 0) { tch.swipeOk = false; return; }
+  if (ctl.panel == 3) {
+    tch.swipeOk = false;
+    if (x > CLOSE_CX - 40 && y < CLOSE_CY + 34) return;   // close: on release
+    int h = rkHit(x, y);
+    if (h >= 300) { rkSel = h - 300; chirp(); drawAll(); return; }
+    if (h >= 0) { ctl.rkPressed = h; chirp(); rkSend(h); drawAll(); }
+    return;
+  }
   if (ctl.panel) {
     tch.swipeOk = false;
     if (ctl.panel == 1 && ctl.nb && y > LP_SL_Y - 26 && y < LP_SL_Y + 26) { ctl.drag = 1; ctlSetBriFromX(x); }
@@ -306,6 +332,16 @@ void ctlTapTile(int i, int x, int y) {
     return;
   }
   if (t.k == 'm') { ctlTimerTap(t, now); redrawTile(i); return; }
+  if (t.k == 'p') {
+    int ps = prnSlotOf(t.id);
+    if (ps < 0) return;
+    ctl.pslot = ps; ctl.panel = 4; ctl.cancelAsk = false;
+    prn[ps].nextAt = 0;                      // fresh numbers now
+    drawAll();
+    return;
+  }
+  if (t.k == 'r') { ctl.panel = 3; queueCmd("rklist"); drawAll(); return; }
+  if (t.k == 's') { ctl.panel = 5; queueCmd("stats"); drawAll(); return; }
   if (t.cf) { ctl.confirm = i; drawAll(); return; }
   char c[48];
   snprintf(c, sizeof(c), "tile:%s", t.id);
@@ -320,11 +356,88 @@ void ctlHoldTile(int i) {
     t.tRun = false; t.tLeft = 0;
     showToast("Timer reset");
     redrawTile(i);
+  } else if (t.k == 'a') {
+    char c[48];
+    snprintf(c, sizeof(c), "hold:%s", t.id);
+    queueCmd(c);
   }
+}
+
+// Roku remote: what is under the finger (-1 nothing, 0..8 buttons, 100 OK, 101..104 up/down/left/right,
+// 200+n app n, 300+n Roku n)
+int rkHit(int x, int y) {
+  int px = 16;
+  for (int i = 0; i < nrk && i < 4; i++) {
+    int w = cv.textWidth(rk[i].n, F_SMALL) + 28;
+    if (w > 150) w = 150;
+    if (x >= px && x < px + w && y >= 14 && y < 62) return 300 + i;
+    px += w + 8;
+  }
+  float dx = x - RK_DX, dy = y - RK_DY, d = sqrtf(dx * dx + dy * dy);
+  if (d < 34) return 100;
+  if (d < RK_DR + 6) {
+    if (fabsf(dx) > fabsf(dy)) return dx < 0 ? 103 : 104;
+    return dy < 0 ? 101 : 102;
+  }
+  for (int i = 0; i < RK_NBTN; i++) {
+    float bx = x - RK_BTNS[i].x, by = y - RK_BTNS[i].y;
+    if (bx * bx + by * by < (RK_BR + 7) * (RK_BR + 7)) return i;
+  }
+  if (nrk && y >= RK_APPS_Y - 4 && y < RK_APPS_Y + 40) {
+    const RokuDev &d2 = rk[rkSel];
+    int ax = 16;
+    for (int i = 0; i < d2.na; i++) {
+      int w = cv.textWidth(d2.appN[i], F_SUB) + 22;
+      if (ax + w > SCR_W - 12) break;
+      if (x >= ax && x < ax + w) return 200 + i;
+      ax += w + 6;
+    }
+  }
+  return -1;
+}
+
+void rkSend(int hit) {
+  if (rkSel >= nrk) return;
+  char c[48];
+  const char *ip = rk[rkSel].ip;
+  if (hit >= 200 && hit < 200 + RK_APPS) snprintf(c, sizeof(c), "rka:%s:%s", ip, rk[rkSel].appId[hit - 200]);
+  else if (hit >= 100 && hit <= 104) {
+    static const char *K[] = {"Select", "Up", "Down", "Left", "Right"};
+    snprintf(c, sizeof(c), "rk:%s:%s", ip, K[hit - 100]);
+  } else if (hit >= 0 && hit < RK_NBTN) snprintf(c, sizeof(c), "rk:%s:%s", ip, RK_BTNS[hit].key);
+  else return;
+  queueCmd(c);
 }
 
 void ctlPanelTap(int x, int y) {
   bool close = x > CLOSE_CX - 40 && y < CLOSE_CY + 34;
+  if (ctl.panel >= 3) {
+    if (ctl.panel == 4 && ctl.cancelAsk) {
+      ctl.cancelAsk = false;
+      if (y > 170 && y < 232 && x > 240 && x < 400) {
+        chirp();
+        char c[24];
+        snprintf(c, sizeof(c), "pr:%d:cancel", ctl.pslot);
+        queueCmd(c);
+        showToast("Cancelling...");
+      }
+      drawAll();
+      return;
+    }
+    if (close) { chirp(); ctl.panel = 0; drawAll(); return; }
+    if (ctl.panel == 4 && ctl.pslot < nprn && y >= PP_BTN_Y - 6 && y < PP_BTN_Y + 54) {
+      PrintSt &p = prn[ctl.pslot];
+      if (p.st != PS_PRINTING && p.st != PS_PAUSED) return;
+      chirp();
+      if (x >= 154 && x < 306) {
+        char c[24];
+        snprintf(c, sizeof(c), "pr:%d:%s", ctl.pslot, p.st == PS_PAUSED ? "resume" : "pause");
+        queueCmd(c);
+        showToast(p.st == PS_PAUSED ? "Resuming..." : "Pausing...");
+      } else if (x >= 314) { ctl.cancelAsk = true; drawAll(); }
+    }
+    return;
+  }
   if (ctl.panel == 1) {
     if (close) { chirp(); ctl.panel = 0; drawAll(); return; }
     if (!ctl.nb) return;
@@ -383,6 +496,11 @@ void ctlTouchUp(int x, int y) {
     drawAll();
     return;
   }
+  if (ctl.panel == 3) {
+    if (ctl.rkPressed >= 0) { ctl.rkPressed = -1; drawAll(); return; }
+    if (!tch.moved && tch.x0 > CLOSE_CX - 40 && tch.y0 < CLOSE_CY + 34) { chirp(); ctl.panel = 0; drawAll(); }
+    return;
+  }
   if (ctl.panel) {
     if (ctl.drag) { ctl.drag = 0; govBriDirty = true; prefs.putInt("lbri", ctl.gBri); return; }
     if (!tch.moved) ctlPanelTap(tch.x0, tch.y0);
@@ -408,7 +526,7 @@ void animateControl(uint32_t now) {
   if (tch.down && tch.kind == T_CTL && ctl.pressed >= 0 && !tch.moved && !tch.longDone && now - tch.t0 > 480) {
     tch.longDone = true;
     int p = ctl.pressed;
-    if (ctl.t[p].k != 'a') { ctlHoldTile(p); }
+    ctlHoldTile(p);
   }
   // clock in the top bar
   uint32_t m = (uint32_t)((ui.utc + ui.tzoff) / 60);
@@ -448,6 +566,17 @@ void animateControl(uint32_t now) {
   } else if (target < 0 && ctl.pressDrawn >= 0) {
     ctl.pressDrawn = -1;
   }
+  // panels that show live numbers ask the PC regularly
+  static uint32_t lastAsk = 0;
+  if (ctl.panel == 5 && now - lastAsk > 1000) { lastAsk = now; queueCmd("stats"); }
+  if (ctl.panel == 3 && now - lastAsk > 3000) { lastAsk = now; queueCmd("rklist"); }
+  if (ctl.netDirty) {
+    ctl.netDirty = false;
+    if (ctl.panel >= 3) { if (!ctl.cancelAsk) drawAll(); }
+    else if (!ctl.panel && ui.idleP <= 0)
+      for (int i = 0; i < ctl.n; i++)
+        if ((ctl.t[i].k == 'p' || ctl.t[i].k == 's') && ctl.t[i].pg == ctl.sub) redrawTile(i);
+  }
   // busy tiles (connecting headphones...) pulse
   static uint32_t lastBusy = 0;
   if (now - lastBusy > 60 && !ctl.panel && ui.idleP <= 0) {
@@ -465,6 +594,11 @@ bool ctlNetFetchTiles(const char *ver) {
   int code;
   String body = httpGet("/api/tiles?dev=" DEVICE, &code);
   if (code != 200) return false;
+  return ctlApplyTiles(body, ver, true);
+}
+
+// body: the PC's /api/tiles answer. save: keep a copy on the screen for the next start-up.
+bool ctlApplyTiles(const String &body, const char *ver, bool save) {
   JsonDocument d;
   if (deserializeJson(d, body)) return false;
   int n = 0;
@@ -484,6 +618,7 @@ bool ctlNetFetchTiles(const char *ver) {
     t.bz = (o["bz"] | 0) != 0;
     t.cf = (o["cf"] | 0) != 0;
     t.min = o["min"] | 25;
+    strncpy(t.ip, o["ip"] | "", sizeof(t.ip) - 1);
     n++;
   }
   LOCK();
@@ -498,11 +633,38 @@ bool ctlNetFetchTiles(const char *ver) {
     same = strcmp(tilesTmp[i].id, ctl.t[i].id) == 0 && tilesTmp[i].w == ctl.t[i].w;
   memcpy(ctl.t, tilesTmp, sizeof(CtlTile) * n);
   ctl.n = n;
+  // printers: keep each one's state (matched by tile id), add new ones, drop removed ones
+  static PrintSt keep[PRN_MAX];
+  int nk = 0;
+  for (int i = 0; i < n && nk < PRN_MAX; i++) {
+    if (tilesTmp[i].k != 'p') continue;
+    int old = prnSlotOf(tilesTmp[i].id);
+    if (old >= 0) keep[nk] = prn[old];
+    else { keep[nk] = PrintSt(); strncpy(keep[nk].id, tilesTmp[i].id, sizeof(keep[nk].id) - 1); }
+    if (strcmp(keep[nk].ip, tilesTmp[i].ip) != 0) {
+      strncpy(keep[nk].ip, tilesTmp[i].ip, sizeof(keep[nk].ip) - 1);
+      keep[nk].ip[sizeof(keep[nk].ip) - 1] = 0;
+      keep[nk].seen = false; keep[nk].st = PS_OFFLINE; keep[nk].nt = 0; keep[nk].nextAt = 0;
+    }
+    nk++;
+  }
+  for (int i = 0; i < nprn; i++) {          // free pictures of printers that are gone
+    bool still = false;
+    for (int j = 0; j < nk; j++) if (keep[j].thumb == prn[i].thumb) still = true;
+    if (!still && prn[i].thumb) heap_caps_free(prn[i].thumb);
+  }
+  for (int i = 0; i < nk; i++) prn[i] = keep[i];
+  nprn = nk;
+  if (ctl.panel == 4 && ctl.pslot >= nprn) ctl.panel = 0;
   ctlLayout();
   if (!same) { ctl.pressed = -1; ctl.confirm = -1; }
   strncpy(ctl.ver, ver, sizeof(ctl.ver) - 1);
   ctl.loaded = true;
   if (ui.page == 1 && !ctl.panel) nf.full = true;
+  if (save) {
+    prefs.putBytes("tiles", body.c_str(), body.length());
+    prefs.putString("tilesv", ver);
+  }
   UNLOCK();
   return true;
 }
@@ -517,6 +679,7 @@ void ctlNetPairStart(const char *tileId) {
     strncpy(ctl.pairCode, d["code"] | "", sizeof(ctl.pairCode) - 1);
     strncpy(ctl.pairTile, tileId, sizeof(ctl.pairTile) - 1);
     ctl.pairState = 1;
+    ctl.panel = 0;                       // the pairing card shows on the tiles page
   } else {
     showToast("Update the PC app first");
   }
@@ -580,4 +743,258 @@ void ctlNetPairPoll() {
   }
   UNLOCK();
   if (again[0]) queueCmd(again);
+}
+
+
+// ================================================================
+// Network task: PC stats, Roku, hold info, printers
+// ================================================================
+void ctlNetStats() {
+  int code;
+  String body = httpGet("/api/stats", &code);
+  JsonDocument d;
+  if (code != 200 || deserializeJson(d, body)) return;
+  LOCK();
+  pcs.ok = d["cpu"].is<int>();
+  pcs.cpu = d["cpu"] | -1; pcs.gpu = d["gpu"] | -1; pcs.gtemp = d["gtemp"] | -1;
+  pcs.clk = d["clk"] | 0.0f; pcs.ram = d["ram"] | 0.0f; pcs.ramT = d["ramt"] | 0.0f;
+  pcs.vram = d["vram"] | 0.0f; pcs.vramT = d["vramt"] | 0.0f;
+  pcs.gw = d["gw"] | -1; pcs.gclk = d["gclk"] | -1; pcs.fan = d["fan"] | -1;
+  pcs.up = d["up"] | -1; pcs.dn = d["dn"] | -1; pcs.disk = d["disk"] | -1; pcs.ctemp = d["ctemp"] | -1;
+  pcs.admin = (d["admin"] | 0) != 0;
+  strncpy(pcs.gname, d["gname"] | "", sizeof(pcs.gname) - 1);
+  if (pcs.ramT > 0) pcs.ramPct = (int)(100 * pcs.ram / pcs.ramT);
+  ctl.netDirty = true;
+  UNLOCK();
+}
+
+void ctlNetRokuList() {
+  int code;
+  String body = httpGet("/api/roku", &code);
+  JsonDocument d;
+  if (code != 200 || deserializeJson(d, body)) { LOCK(); rkLoaded = true; ctl.netDirty = true; UNLOCK(); return; }
+  LOCK();
+  int n = 0;
+  for (JsonObject o : d["devs"].as<JsonArray>()) {
+    if (n >= RK_MAX) break;
+    RokuDev &r = rk[n];
+    memset(&r, 0, sizeof(r));
+    strncpy(r.ip, o["ip"] | "", sizeof(r.ip) - 1);
+    strncpy(r.n, o["n"] | "Roku", sizeof(r.n) - 1);
+    strncpy(r.app, o["app"] | "", sizeof(r.app) - 1);
+    r.tv = (o["tv"] | 0) != 0;
+    r.on = (o["on"] | 0) != 0;
+    for (JsonArray a : o["apps"].as<JsonArray>()) {
+      if (r.na >= RK_APPS) break;
+      strncpy(r.appId[r.na], a[0] | "", sizeof(r.appId[0]) - 1);
+      strncpy(r.appN[r.na], a[1] | "", sizeof(r.appN[0]) - 1);
+      r.na++;
+    }
+    n++;
+  }
+  nrk = n;
+  if (rkSel >= nrk) rkSel = 0;
+  rkLoaded = true;
+  if (ctl.rkPressed < 0) ctl.netDirty = true;
+  UNLOCK();
+}
+
+bool ctlNetTok(char *tok) {
+  LOCK();
+  strcpy(tok, ctl.tok);
+  UNLOCK();
+  return tok[0] != 0;
+}
+
+void ctlNetRoku(const char *arg, bool app) {     // arg: "ip:key" or "ip:appid"
+  char tok[40];
+  if (!ctlNetTok(tok)) { ctlNetPairStart(""); return; }
+  const char *colon = strchr(arg, ':');
+  if (!colon) return;
+  String ip = String(arg).substring(0, colon - arg);
+  int code;
+  httpGet("/api/rokucmd?ip=" + ip + (app ? "&app=" : "&k=") + urlEncode(colon + 1) + "&tok=" + tok, &code);
+  if (code == 401) { LOCK(); ctl.tok[0] = 0; ctl.tokDirty = true; UNLOCK(); ctlNetPairStart(""); }
+}
+
+void ctlNetHold(const char *id) {
+  char tok[40];
+  if (!ctlNetTok(tok)) return;
+  int code;
+  String body = httpGet(String("/api/tile?hold=1&id=") + id + "&tok=" + tok, &code);
+  JsonDocument d;
+  if (code == 200 && !deserializeJson(d, body)) {
+    const char *m = d["toast"] | "";
+    if (m[0]) { LOCK(); showToast(m); UNLOCK(); }
+  }
+}
+
+// ---- printers (Moonraker): the screen talks to them directly ----
+WiFiClient prClient;
+HTTPClient prHttp;
+
+int prnGet(const char *ip, const String &path, String &body, int timeoutMs) {
+  prHttp.setReuse(false);
+  prHttp.setConnectTimeout(900);
+  prHttp.setTimeout(timeoutMs);
+  if (!prHttp.begin(prClient, String("http://") + ip + path)) return -1;
+  int code = prHttp.GET();
+  if (code > 0) body = prHttp.getString();
+  prHttp.end();
+  return code;
+}
+
+int prnPost(const char *ip, const String &path) {
+  prHttp.setReuse(false);
+  prHttp.setConnectTimeout(900);
+  prHttp.setTimeout(4000);
+  if (!prHttp.begin(prClient, String("http://") + ip + path)) return -1;
+  int code = prHttp.POST("");
+  prHttp.end();
+  return code;
+}
+
+static int prnStateOf(const char *s) {
+  if (!strcmp(s, "printing")) return PS_PRINTING;
+  if (!strcmp(s, "paused")) return PS_PAUSED;
+  if (!strcmp(s, "complete")) return PS_DONE;
+  if (!strcmp(s, "error")) return PS_ERROR;
+  if (!strcmp(s, "cancelled")) return PS_CANCELLED;
+  return PS_STANDBY;
+}
+
+void ctlNetPrinterCmd(int slot, const char *act) {
+  char ip[32];
+  LOCK();
+  bool ok = slot >= 0 && slot < nprn;
+  if (ok) strcpy(ip, prn[slot].ip);
+  UNLOCK();
+  if (!ok) return;
+  int code = prnPost(ip, String("/printer/print/") + act);
+  LOCK();
+  if (slot < nprn) {
+    prn[slot].nextAt = 0;
+    if (code != 200) snprintf(prn[slot].msg, sizeof(prn[slot].msg), "The printer said no (%d)", code);
+    else prn[slot].msg[0] = 0;
+  }
+  ctl.netDirty = true;
+  UNLOCK();
+}
+
+void ctlNetPrinterThumb(int slot, const char *ip, const char *file) {
+  if (!httpBegin(String("/api/thumb?s=" ) + THUMB_S + "&h=" + urlEncode(ip) + "&f=" + urlEncode(file), 1500, 6000)) return;
+  int code = http.GET();
+  if (code != 200) { if (code > 0) http.end(); else netReset(); return; }
+  static uint16_t *tmp = nullptr;
+  if (!tmp) tmp = (uint16_t *)heap_caps_malloc(THUMB_S * THUMB_S * 2, MALLOC_CAP_SPIRAM);
+  if (!tmp) { http.end(); return; }
+  bool ok = readExact(http.getStreamPtr(), (uint8_t *)tmp, THUMB_S * THUMB_S * 2, 5000);
+  if (ok) http.end(); else netReset();
+  if (!ok) return;
+  LOCK();
+  if (slot < nprn && strcmp(prn[slot].estFile, file) == 0) {
+    if (!prn[slot].thumb) prn[slot].thumb = (uint16_t *)heap_caps_malloc(THUMB_S * THUMB_S * 2, MALLOC_CAP_SPIRAM);
+    if (prn[slot].thumb) { memcpy(prn[slot].thumb, tmp, THUMB_S * THUMB_S * 2); prn[slot].thumbOk = true; }
+    ctl.netDirty = true;
+  }
+  UNLOCK();
+}
+
+void ctlNetPrinters() {
+  uint32_t now = millis();
+  for (int slot = 0; slot < PRN_MAX; slot++) {
+    char ip[32], file[64];
+    int nt, oldSt;
+    bool needObjects, needEst;
+    LOCK();
+    if (slot >= nprn || !prn[slot].ip[0] || (int32_t)(now - prn[slot].nextAt) < 0) { UNLOCK(); continue; }
+    PrintSt &P0 = prn[slot];
+    bool watching = ui.page == 1 && (ctl.panel == 0 || (ctl.panel == 4 && ctl.pslot == slot));
+    P0.nextAt = now + (P0.st == PS_OFFLINE && P0.seen ? 20000 : watching ? 2000 : 10000);
+    strcpy(ip, P0.ip);
+    nt = P0.nt;
+    oldSt = P0.st;
+    needObjects = nt == 0;
+    UNLOCK();
+
+    String body;
+    if (needObjects) {                    // which extruders does it have? (the U1 has four)
+      int code = prnGet(ip, "/printer/objects/list", body, 1500);
+      JsonDocument d;
+      if (code != 200 || deserializeJson(d, body)) {
+        LOCK(); if (slot < nprn) { prn[slot].st = PS_OFFLINE; } ctl.netDirty = true; UNLOCK();
+        continue;
+      }
+      int cnt = 0;
+      for (JsonVariant ov : d["result"]["objects"].as<JsonArray>()) {
+        const char *o = ov.as<const char *>();
+        if (!o) continue;
+        if (!strcmp(o, "extruder") || !strcmp(o, "extruder1") || !strcmp(o, "extruder2") || !strcmp(o, "extruder3")) cnt++;
+      }
+      nt = cnt < 1 ? 1 : cnt;
+      LOCK(); if (slot < nprn) prn[slot].nt = nt; UNLOCK();
+    }
+    String q = "/printer/objects/query?print_stats&virtual_sdcard&heater_bed&toolhead&extruder";
+    for (int i = 1; i < nt; i++) q += "&extruder" + String(i);
+    int code = prnGet(ip, q, body, 1500);
+    JsonDocument d;
+    if (code != 200 || deserializeJson(d, body)) {
+      LOCK(); if (slot < nprn) prn[slot].st = PS_OFFLINE; ctl.netDirty = true; UNLOCK();
+      continue;
+    }
+    JsonObject st = d["result"]["status"];
+    LOCK();
+    if (slot >= nprn) { UNLOCK(); continue; }
+    PrintSt &P = prn[slot];
+    P.seen = true;
+    P.st = prnStateOf(st["print_stats"]["state"] | "standby");
+    strncpy(P.file, st["print_stats"]["filename"] | "", sizeof(P.file) - 1);
+    P.dur = (int)(st["print_stats"]["print_duration"] | 0.0f);
+    P.layer = st["print_stats"]["info"]["current_layer"] | 0;
+    P.layers = st["print_stats"]["info"]["total_layer"] | 0;
+    P.prog = st["virtual_sdcard"]["progress"] | 0.0f;
+    P.bed = st["heater_bed"]["temperature"] | 0.0f;
+    P.bedT = st["heater_bed"]["target"] | 0.0f;
+    const char *act = st["toolhead"]["extruder"] | "extruder";
+    P.active = act[8] >= '1' && act[8] <= '3' ? act[8] - '0' : 0;
+    for (int i = 0; i < nt && i < 4; i++) {
+      char k[12];
+      if (i == 0) strcpy(k, "extruder"); else snprintf(k, sizeof(k), "extruder%d", i);
+      P.t[i] = st[k]["temperature"] | 0.0f;
+      P.tt[i] = st[k]["target"] | 0.0f;
+    }
+    if (P.est > 0 && strcmp(P.estFile, P.file) == 0) P.eta = P.est - P.dur > 0 ? P.est - P.dur : 0;
+    else if (P.prog > 0.02f) P.eta = (int)(P.dur / P.prog) - P.dur;
+    else P.eta = -1;
+    needEst = P.file[0] && strcmp(P.estFile, P.file) != 0 && (P.st == PS_PRINTING || P.st == PS_PAUSED);
+    strcpy(file, P.file);
+    bool finished = oldSt == PS_PRINTING && P.st == PS_DONE;
+    if (finished) {
+      const char *name = "Print";
+      for (int i = 0; i < ctl.n; i++) if (strcmp(ctl.t[i].id, P.id) == 0) name = ctl.t[i].lb;
+      char m[48];
+      snprintf(m, sizeof(m), "%s: print finished", name);
+      showToast(m);
+      timerBeeps = 6;
+      timerBeepAt = millis();
+    }
+    ctl.netDirty = true;
+    UNLOCK();
+
+    if (needEst) {                        // the slicer's time estimate and the preview picture, once per file
+      String mb;
+      int mc = prnGet(ip, "/server/files/metadata?filename=" + urlEncode(file), mb, 2500);
+      JsonDocument md;
+      int est = 0;
+      if (mc == 200 && !deserializeJson(md, mb)) est = (int)(md["result"]["estimated_time"] | 0.0f);
+      LOCK();
+      if (slot < nprn) {
+        prn[slot].est = est;
+        strncpy(prn[slot].estFile, file, sizeof(prn[slot].estFile) - 1);
+        prn[slot].thumbOk = false;
+      }
+      UNLOCK();
+      if (nf.pcOk) ctlNetPrinterThumb(slot, ip, file);
+    }
+  }
 }

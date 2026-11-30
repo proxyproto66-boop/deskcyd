@@ -1830,10 +1830,12 @@ def kasa_click(icon, item):
         if not pw:
             return
         try:
-            hub.kasa.set_login(user.strip(), pw)
-            message_box("Saved. Looking for your plugs now - add them in Control center... as 'Kasa smart plug' tiles.")
+            report = hub.kasa.set_login(user.strip(), pw)
         except Exception as e:
             message_box("Couldn't save the login: " + str(e))
+            return
+        message_box("Kasa login saved.\n\n" + report +
+                    "\n\nAdd plugs in Control center... as 'Kasa smart plug' tiles.")
     threading.Thread(target=run, daemon=True).start()
 
 

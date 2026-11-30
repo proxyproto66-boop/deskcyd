@@ -35,6 +35,7 @@ import time
 import unicodedata
 
 import control
+import hub
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -84,7 +85,7 @@ UPDATE_CHECK_SECONDS = 1800
 lock = threading.Lock()
 state = {
     "active": False, "playing": False, "pos_ms": 0, "dur_ms": 0,
-    "bg": 0x18E3, "lc": 0xFFFFFF, "tid": "", "aid": "", "liked": -1, "sp": False,
+    "bg": 0x18E3, "lc": 0xFFFFFF, "lc2": 0xFFD9A8, "tid": "", "aid": "", "liked": -1, "sp": False,
     "app": APP_VERSION, "fwl": 0, "fwr": False,
     "lid": "", "fish": 0, "shuf": -1, "rep": -1, "vol": -1, "next": "",
 }
@@ -401,7 +402,7 @@ async def poll_once():
                 img, avg = process_art(raw, bg_rgb)
         except Exception:
             img = None
-        lc = light_color(img) if img is not None else 0xFFFFFF
+        lc, lc2 = light_colors(img) if img is not None else (0xFFFFFF, 0xFFD9A8)
         new_bg565 = rgb565(tint(avg, 64))
         new_bg = from565(new_bg565)          # exactly the color the screen will fill with
         built = {}
@@ -419,6 +420,7 @@ async def poll_once():
             media.update(built)
             state["bg"] = new_bg565
             state["lc"] = lc
+            state["lc2"] = lc2
             state["aid"] = built["cyd"]["aid"]     # older firmware reads these
             state["tid"] = built["cyd"]["tid"]
 
@@ -826,6 +828,34 @@ def packed(body):
     return z
 
 
+def light_colors(img):
+    """(main colour, second colour) for the lights; the second is another strong colour from
+    the cover, or the main one shifted round the colour wheel."""
+    import colorsys
+    c1 = light_color(img)
+    small = img.convert("RGB").resize((40, 40))
+    h1 = colorsys.rgb_to_hsv(((c1 >> 16) & 255) / 255, ((c1 >> 8) & 255) / 255, (c1 & 255) / 255)[0]
+    bins = [[0.0, 0.0, 0.0, 0.0] for _ in range(24)]
+    for r, g, b in small.getdata():
+        h, sat, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+        w = (sat ** 2) * v
+        if w < 0.02 or min(abs(h - h1), 1 - abs(h - h1)) < 0.12:
+            continue
+        k = int(h * 24) % 24
+        bins[k][0] += w
+        bins[k][1] += r * w
+        bins[k][2] += g * w
+        bins[k][3] += b * w
+    k = max(range(24), key=lambda i: bins[i][0])
+    if bins[k][0] >= 5:
+        w, r, g, b = bins[k]
+        h = colorsys.rgb_to_hsv(r / w / 255, g / w / 255, b / w / 255)[0]
+    else:
+        h = (h1 + 0.11) % 1.0
+    r, g, b = colorsys.hsv_to_rgb(h, 0.85, 1.0)
+    return c1, (int(r * 255) << 16) | (int(g * 255) << 8) | int(b * 255)
+
+
 def light_color(img):
     """The cover's most vivid main colour, made bright and strong for the RGB light (0xRRGGBB).
     Pixels are grouped by hue; the group with the most colourful pixels wins, so a dark cover
@@ -1061,6 +1091,7 @@ def viz_thread():
             var = np.full(VIZ_BANDS, 36.0)        # ... and how much it usually moves
             fast = np.full(VIZ_BANDS, -60.0)      # a quicker average, for "something just started"
             bass_avg, kick = -60.0, 0.0
+            db_meter = -60.0
             loud_max = -60.0
             warm = False                          # averages start from the music itself
             heard = 0
@@ -1138,7 +1169,12 @@ def viz_thread():
                 level *= gate
                 k = kick * gate
 
-                pkt = b"V2" + bytes((level * 255).astype(np.uint8)) + bytes([int(k * 255)])
+                # loudness of the music (dBFS of the last ~20 ms), held like a VU meter
+                rms = float(np.sqrt(np.mean(buf[-1024:] ** 2))) if got or gate > 0 else 0.0
+                db_now = 20 * np.log10(rms + 1e-9)
+                db_meter = db_now if db_now > db_meter else db_meter - 20 * dt
+                dbb = int(np.clip((db_meter + 60) / 60 * 255, 0, 255))
+                pkt = b"V2" + bytes((level * 255).astype(np.uint8)) + bytes([int(k * 255), dbb])
                 now = time.time()
                 with lock:
                     targets = [ip for ip, seen in viz_clients.items() if now - seen < 10]
@@ -1450,6 +1486,8 @@ class Handler(BaseHTTPRequestHandler):
             st["epoch"] = int(now)
             try:
                 st["tv"] = control.version()          # Control center tiles changed?
+                if hub.stats.mini:
+                    st["pc"] = hub.stats.mini_values()
             except Exception as e:
                 print("tiles error:", e)
             st["tz"] = tzoff
@@ -1489,8 +1527,40 @@ class Handler(BaseHTTPRequestHandler):
             if not control.token_ok(q.get("tok", [""])[0]):
                 self._json({"ok": False, "pair": True, "toast": "Pair with your PC first"}, 401)
             else:
-                ok, msg = control.run_tile(q.get("id", [""])[0])
+                tid = q.get("id", [""])[0]
+                if q.get("hold", ["0"])[0] == "1":
+                    ok, msg = control.run_hold(tid)
+                else:
+                    ok, msg = control.run_tile(tid)
                 self._json({"ok": ok, "toast": ascii_fold(msg)[:44]})
+        elif p == "/api/stats":
+            hub.stats.want_until = time.time() + 4
+            self._json(hub.stats.data)
+        elif p == "/api/roku":
+            hub.roku.want_until = time.time() + 10
+            self._json({"devs": hub.roku.listing()})
+        elif p == "/api/rokucmd":
+            if not control.token_ok(q.get("tok", [""])[0]):
+                self._json({"ok": False, "pair": True}, 401)
+            else:
+                ip, ok = q.get("ip", [""])[0], False
+                try:
+                    if ip in hub.roku.devs:
+                        if q.get("app", [""])[0]:
+                            ok = hub.roku.launch(ip, q["app"][0])
+                        else:
+                            ok = hub.roku.key(ip, q.get("k", ["Home"])[0])
+                except Exception as e:
+                    print("roku command failed:", e)
+                self._json({"ok": ok})
+        elif p == "/api/thumb":
+            try:
+                data = hub.printer_thumb(q.get("h", [""])[0], q.get("f", [""])[0],
+                                         max(32, min(160, int(q.get("s", ["96"])[0]))))
+            except Exception as e:
+                print("printer picture failed:", e)
+                data = None
+            self._send(200 if data else 404, data or b"none", "application/octet-stream")
         elif p == "/api/pair":
             req = q.get("req", [""])[0]
             if req:
@@ -1659,7 +1729,7 @@ def message_box(text):
     ctypes.windll.user32.MessageBoxW(None, text, "DeskCYD", 0x40)
 
 
-def ask_text(title, prompt):
+def ask_text(title, prompt, show=None):
     """Small input box, shown by the one thread that owns DeskCYD's windows."""
     from tkinter import simpledialog
     done = threading.Event()
@@ -1667,7 +1737,8 @@ def ask_text(title, prompt):
 
     def ask():
         try:
-            out["v"] = simpledialog.askstring(title, prompt, parent=control.ui.root)
+            kw = {"show": show} if show else {}
+            out["v"] = simpledialog.askstring(title, prompt, parent=control.ui.root, **kw)
         finally:
             done.set()
     control.ui.call(ask)
@@ -1732,6 +1803,40 @@ def toggle_autostart(icon, item):
     set_autostart(not autostart_enabled())
 
 
+def admin_label(item=None):
+    return "Running as administrator" if hub.is_admin() else "Restart as administrator"
+
+
+def admin_click(icon, item):
+    if hub.is_admin():
+        return
+    if getattr(sys, "frozen", False):
+        exe, params = sys.executable, "--elevated"
+    else:
+        exe, params = sys.executable, f'"{os.path.abspath(__file__)}" --elevated'
+    # Windows asks "Do you want to allow this app to make changes?"; if yes, this copy steps aside
+    r = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 1)
+    if r > 32:
+        icon.stop()
+        os._exit(0)
+
+
+def kasa_click(icon, item):
+    def run():
+        user = ask_text("DeskCYD - Kasa", "Your TP-Link / Kasa app email:")
+        if not user:
+            return
+        pw = ask_text("DeskCYD - Kasa", "Your TP-Link / Kasa app password:\n(saved encrypted for this Windows user)", show="*")
+        if not pw:
+            return
+        try:
+            hub.kasa.set_login(user.strip(), pw)
+            message_box("Saved. Looking for your plugs now - add them in Control center... as 'Kasa smart plug' tiles.")
+        except Exception as e:
+            message_box("Couldn't save the login: " + str(e))
+    threading.Thread(target=run, daemon=True).start()
+
+
 def quit_app(icon, item):
     icon.stop()
     os._exit(0)
@@ -1751,9 +1856,15 @@ class SingleServer(ThreadingHTTPServer):
 
 def main():
     global tray_icon
-    try:
-        server = SingleServer(("0.0.0.0", HTTP_PORT), Handler)
-    except OSError:
+    server = None
+    tries = 40 if "--elevated" in sys.argv else 1      # restarted as admin: the old copy is closing
+    for i in range(tries):
+        try:
+            server = SingleServer(("0.0.0.0", HTTP_PORT), Handler)
+            break
+        except OSError:
+            time.sleep(0.25)
+    if server is None:
         message_box("DeskCYD is already running (look for its icon in the system tray).")
         return
 
@@ -1783,9 +1894,11 @@ def main():
         pystray.MenuItem(status_text, None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Control center...", lambda icon, item: control.open_setup()),
+        pystray.MenuItem("Kasa account...", kasa_click),
         pystray.MenuItem(spotify_label, spotify_menu),
         pystray.MenuItem(app_update_label, app_update_click),
         pystray.MenuItem("Start with Windows", toggle_autostart, checked=lambda item: autostart_enabled()),
+        pystray.MenuItem(admin_label, admin_click, checked=lambda item: hub.is_admin()),
         pystray.MenuItem("Quit DeskCYD", quit_app),
     )
     tray_icon = pystray.Icon(APP_NAME, make_icon(), "DeskCYD", menu)

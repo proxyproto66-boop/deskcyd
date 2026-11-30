@@ -1048,6 +1048,18 @@ void ctlVoiceDo(JsonArray acts) {            // call with mtx held
   }
 }
 
+// show the answer on the Jarvis screen and do the screen-side actions; call with mtx held
+void voiceShow(JsonDocument &d) {
+  strncpy(ui.heard, d["heard"] | "", sizeof(ui.heard) - 1);
+  strncpy(ui.voiceMsg, d["toast"] | "", sizeof(ui.voiceMsg) - 1);
+  ui.heard[sizeof(ui.heard) - 1] = 0;
+  ui.voiceMsg[sizeof(ui.voiceMsg) - 1] = 0;
+  ctlVoiceDo(d["do"].as<JsonArray>());
+  ui.voice = 3;
+  voiceUntil = millis() + 1200;          // then back to the page you were on
+  if (ui.page == 1 && !ctl.panel) ctl.netDirty = true;
+}
+
 void netVoice() {
   char tok[40];
   LOCK();
@@ -1077,17 +1089,11 @@ void netVoice() {
     ctl.tokDirty = true;
     pair = true;
   } else if (code == 200 && !deserializeJson(d, body)) {
-    strncpy(ui.heard, d["heard"] | "", sizeof(ui.heard) - 1);
-    strncpy(ui.voiceMsg, d["toast"] | "", sizeof(ui.voiceMsg) - 1);
-    ui.heard[sizeof(ui.heard) - 1] = 0;
-    ui.voiceMsg[sizeof(ui.voiceMsg) - 1] = 0;
-    ctlVoiceDo(d["do"].as<JsonArray>());
-    ui.voice = 3;
-    voiceUntil = millis() + (ui.heard[0] ? 3500 : 2500);
+    voiceShow(d);
   } else {
     strcpy(ui.voiceMsg, code > 0 ? "The PC app needs updating" : "Couldn't reach the PC");
     ui.voice = 3;
-    voiceUntil = millis() + 2500;
+    voiceUntil = millis() + 2000;
   }
   nf.full = true;
   if (ui.page == 1 && !ctl.panel) ctl.netDirty = true;

@@ -201,9 +201,30 @@ class Kasa:
         return os.path.exists(self._cred_path())
 
     def set_login(self, user, pw):
+        """Saves the login, searches, and returns a short report of what was found."""
         with open(self._cred_path(), "w", encoding="utf-8") as fh:
             json.dump({"u": protect(user), "p": protect(pw)}, fh)
-        self.call(self._discover(reset=True))
+        try:
+            self.call(self._discover(reset=True), wait=40)
+        except Exception as e:
+            return "The search didn't finish: " + str(e)[:80]
+        return self.report()
+
+    def report(self):
+        if not self.info:
+            return ("No Kasa plugs answered on your network.\n\n" + (self.error + "\n\n" if self.error else "") +
+                    "Check that the plugs and this PC are on the same Wi-Fi (not a guest network).")
+        lines = []
+        for h, i in sorted(self.info.items(), key=lambda x: x[1]["name"].lower()):
+            if i.get("err"):
+                lines.append(f"{i['name']} ({h}): {i['err']}")
+            else:
+                lines.append(f"{i['name']} ({h}): OK, {'on' if i['on'] else 'off'}")
+        msg = "Found:\n\n" + "\n".join(lines)
+        if any(i.get("err") for i in self.info.values()):
+            msg += ("\n\nFor 'login refused': in the Kasa or Tapo app turn on Third-Party Compatibility "
+                    "(Me > Third-Party Services), check the email/password, then try Kasa account... again.")
+        return msg
 
     def _login(self):
         try:
@@ -242,11 +263,26 @@ class Kasa:
                     await self._refresh(host)
             await asyncio.sleep(4)
 
+    def _targets(self):
+        """Broadcast addresses for every network this PC is on (one wide broadcast can leave
+        through the wrong adapter on PCs with a VPN / virtual network cards)."""
+        out = ["255.255.255.255"]
+        try:
+            for ip in ctx.local_ips():
+                a = ipaddress.ip_address(ip)
+                if a.version == 4 and a.is_private:
+                    b = str(ipaddress.ip_network(ip + "/24", strict=False).broadcast_address)
+                    if b not in out:
+                        out.append(b)
+        except Exception:
+            pass
+        return out
+
     async def _discover(self, reset=False):
         try:
             from kasa import Discover, Credentials
         except Exception as e:
-            self.error = "python-kasa missing"
+            self.error = "python-kasa missing from the app"
             print("kasa:", e)
             return
         login = self._login()
@@ -254,18 +290,41 @@ class Kasa:
         if reset:
             self.devs.clear()
             self.info.clear()
-        try:
-            found = await Discover.discover(credentials=cred, timeout=4)
-        except Exception as e:
-            self.error = str(e)[:60]
-            print("kasa discover failed:", e)
-            return
+        failed = {}
+
+        async def unsupported(err):
+            msg = str(err)
+            m = re.search(r"(\d+\.\d+\.\d+\.\d+)", msg)
+            if m:
+                failed[m.group(1)] = "not supported: " + msg[:60]
+
+        async def one(target):
+            try:
+                return await Discover.discover(target=target, credentials=cred, timeout=5,
+                                               on_unsupported=unsupported)
+            except TypeError:                    # older python-kasa without on_unsupported
+                return await Discover.discover(target=target, credentials=cred, timeout=5)
+            except Exception as e:
+                print("kasa discover", target, "failed:", e)
+                return {}
+        results = await asyncio.gather(*[one(t) for t in self._targets()])
+        found = {}
+        for r in results:
+            found.update(r or {})
         for host, dev in found.items():
             if host in self.devs:
                 continue
             self.devs[host] = dev
             await self._refresh(host)
-        self.error = "" if found else "No plugs found"
+        for host, why in failed.items():
+            if host not in self.info:
+                self.info[host] = {"name": host, "on": False, "w": None, "kwh": None, "err": why}
+        if found or failed:
+            self.error = ""
+        else:
+            self.error = "No plugs found"
+        if not login and found:
+            self.error = "Add your Kasa login (tray > Kasa account...)"
 
     async def _refresh(self, host):
         dev = self.devs.get(host)
@@ -291,11 +350,17 @@ class Kasa:
             self.info[host] = info
         except Exception as ex:
             msg = str(ex)
-            if "auth" in msg.lower() or "credential" in msg.lower():
-                self.error = "Kasa login refused"
+            low = msg.lower()
+            if "auth" in low or "credential" in low or "login" in low or "handshake" in low:
+                why = "login refused"
+            elif "timeout" in low or "timed out" in low:
+                why = "not answering"
+            else:
+                why = msg[:50] or type(ex).__name__
             print("kasa", host, "update failed:", ex)
-            if host in self.info:
-                self.info[host]["off"] = True
+            old = self.info.get(host)
+            name = (old or {}).get("name") or getattr(dev, "alias", None) or host
+            self.info[host] = {"name": name, "on": False, "w": None, "kwh": None, "err": why}
 
     async def _set(self, host, on):
         dev = self.devs.get(host)
@@ -313,7 +378,9 @@ class Kasa:
 
     # ---- used by tiles ----
     def plugs(self):
-        return [(i["name"], h) for h, i in sorted(self.info.items(), key=lambda x: x[1]["name"].lower())]
+        """[(label, host)] for every plug found, including ones that failed (with the reason)."""
+        return [(i["name"] + (f" - {i['err']}" if i.get("err") else ""), h)
+                for h, i in sorted(self.info.items(), key=lambda x: x[1]["name"].lower())]
 
     def set(self, host, on):
         try:

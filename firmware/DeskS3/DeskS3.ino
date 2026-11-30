@@ -105,6 +105,9 @@ uint32_t fastPollUntil = 0, lyrRetryAt = 0;
 // speed readout (Serial log every 5 s)
 uint32_t perfFrames = 0, perfDrawUs = 0, perfAt = 0;
 void runCmd(const char *cmd);
+bool ctlNetFetchTiles(const char *ver);
+void ctlNetRunTile(const char *id);
+void ctlNetPairPoll();
 
 // ---------- smooth scrolling lists (Settings, playlists, locations) ----------
 // The finger moves the list directly; let go and it keeps gliding, slowing down. Pulled past
@@ -163,7 +166,7 @@ uint32_t lastMusicAt = 0;          // for the idle clock
 float pressVel[5] = {0, 0, 0, 0, 0};
 const char *profileName() { return ui.term ? "s3t" : "s3"; }
 
-enum TouchKind { T_NONE, T_TOP, T_SCRUB, T_BUTTON, T_LIST, T_ART, T_MAP, T_SET, T_LOCLIST, T_LOCINDEX, T_SLIDER,
+enum TouchKind { T_NONE, T_TOP, T_SCRUB, T_BUTTON, T_LIST, T_ART, T_CTL, T_SET, T_LOCLIST, T_LOCINDEX, T_SLIDER,
                  T_NPSWIPE, T_LYR, T_VOL };
 struct TouchState {
   bool down = false;
@@ -174,7 +177,6 @@ struct TouchState {
   int listScroll0 = 0;
   bool longDone = false;
   bool swipeOk = false;   // touch started in the swipe zone
-  float mapOff0 = 0;
   bool dragging = false;  // map time drag / settings scroll / lyrics drag in progress
   float ang = 0;          // cover drag: last finger angle
   float lyr0 = 0;         // lyrics drag: scroll at the start
@@ -300,19 +302,13 @@ void drawRegion(int x, int y, int w, int h) {
 
 void drawAll() { drawRegion(0, 0, SCR_W, SCR_H); }
 
-float wxTarget = 0;          // weather panel: 0 closed, 1 open
-void resetMapPage() {
-  ui.mapOffMin = 0;
-  ui.wxPos = 0;
-  wxTarget = 0;
-}
 
 // Slide to another page (call with mtx held). Both pages are drawn whole into PSRAM,
 // then every frame shows part of each. dir = +1: the new page comes in from the right.
 void slideTo(int newPage, int dir) {
   if (newPage == ui.page) return;
   ui.plOpen = false;
-  if (ui.page == 1) resetMapPage();
+  ctl.panel = 0; ctl.confirm = -1; ctl.pressed = -1; ctl.drag = 0;
   if (!ui.anim || ui.otaProgress >= 0 || !pageA) {
     ui.page = newPage;
     drawAll();
@@ -669,7 +665,12 @@ void pollPC() {
   needText = strcmp(tid, nf.tid) != 0 && !nf.pendText;
   needArt = strcmp(aid, nf.aid) != 0 && !nf.pendArt;
   if (needText) nf.awaitArt = needArt;
+  char tv[12];
+  strncpy(tv, doc["tv"] | "", sizeof(tv) - 1); tv[sizeof(tv) - 1] = 0;
+  bool needTiles = tv[0] && strcmp(tv, ctl.ver) != 0;
   UNLOCK();
+
+  if (needTiles) ctlNetFetchTiles(tv);      // Control center tiles changed on the PC
 
   bool fail = false;
   serviceCmds();
@@ -884,6 +885,8 @@ void runCmd(const char *cmd) {
     doOta();
   } else if (strncmp(cmd, "loc:", 4) == 0) {
     fetchLocList(cmd + 4);
+  } else if (strncmp(cmd, "tile:", 5) == 0) {
+    ctlNetRunTile(cmd + 5);
   }
 }
 
@@ -895,6 +898,7 @@ void netTask(void *) {
     listenForBeacon();
     if (!haveServer) { vTaskDelay(pdMS_TO_TICKS(50)); continue; }
     if (serviceCmds()) lastPoll = millis() - 250;
+    ctlNetPairPoll();
     if (volPending >= 0 && millis() - volSentAt > 120) {
       int v = volPending;
       volPending = -1;
@@ -926,14 +930,6 @@ bool readTouch(int &x, int &y) {
 }
 
 
-// map time drag: the sun follows the finger (4 minutes of time per degree of longitude)
-const float MAP_MIN_PER_PX = 4.0f / MAP_PX_PER_DEG_LON;
-const float MAP_MAX_OFF_MIN = 12 * 60;
-bool mapDirty = false;
-uint32_t glideAt = 0, glideT0 = 0, wxOpenedAt = 0;
-bool gliding = false;
-float glideFrom = 0;
-
 void applyRotation() {
   lcd::flipped = ui.flipped;
   touch::flipped = ui.flipped;
@@ -957,11 +953,7 @@ void redrawVol() { drawRegion(VOL_X, 64, SCR_W - VOL_X, 240); }
 // soft tap sound (volume from Settings)
 void chirp() { sound::tick(ui.chirpVol); }
 
-void toggleWeather() {
-  wxTarget = wxTarget > 0.5f ? 0 : 1;
-  wxOpenedAt = millis();
-  chirp();
-}
+#include "ctl_logic.h"
 
 // ---------- location picker ----------
 void locRequest(int level) {
@@ -1214,12 +1206,11 @@ void onTouchDown(int x, int y) {
   tch.swipeOk = y < SWIPE_H;
 
   if (ui.page == 1) {
-    wxOpenedAt = millis();          // touching the map keeps the weather panel open
-    gliding = false;
-    glideAt = 0;
-    if (y < SWIPE_H) { tch.kind = T_TOP; return; }
-    tch.kind = T_MAP;
-    tch.mapOff0 = ui.mapOffMin;
+    lastMusicAt = millis();
+    if (ui.idleP > 0.3f) { tch.kind = T_NONE; return; }    // first touch brings the page back
+    if (y < TOP_H + 4 && !ctl.panel && !ctl.pairState && ctl.confirm < 0) { tch.kind = T_TOP; return; }
+    tch.kind = T_CTL;
+    ctlTouchDown(x, y);
     return;
   }
   if (ui.page == 2) {
@@ -1354,14 +1345,8 @@ void onTouchMove(int x, int y) {
     case T_LOCINDEX:
       locJumpToLetter(y);
       break;
-    case T_MAP:
-      if (tch.dragging || abs(dx) > 6) {
-        tch.dragging = true;
-        float off = tch.mapOff0 - dx * MAP_MIN_PER_PX;   // drag left = later
-        if (off > MAP_MAX_OFF_MIN) off = MAP_MAX_OFF_MIN;
-        if (off < -MAP_MAX_OFF_MIN) off = -MAP_MAX_OFF_MIN;
-        if (off != ui.mapOffMin) { ui.mapOffMin = off; mapDirty = true; }
-      }
+    case T_CTL:
+      ctlTouchMove(x, y, dx, dy);
       break;
     case T_SLIDER:
       setSlider(tch.sliderRow, x);
@@ -1419,10 +1404,9 @@ void onTouchUp() {
       if (tch.moved) break;
       if (updateAvailable(ui) && y < TOP_H) {
         // tap on the "Update" pill -> settings page
-        bool hit = ui.page == 1 ? (x < UPDATE_PILL_X_MAP + PILL_W + 10) : (x > SCR_W - PILL_W - 24);
+        bool hit = x > SCR_W - PILL_W - 24;
         if (hit && ui.page != 2) { slideTo(2, 1); break; }
       }
-      if (ui.page == 1) toggleWeather();
       break;
     case T_SCRUB: {
       char c[24];
@@ -1520,9 +1504,8 @@ void onTouchUp() {
       scRelease(locSc, millis());
       if (!tch.moved && !tch.stopTap) locPick((tch.y0 - PL_TOP + ui.locScroll) / PL_ROW_H);
       break;
-    case T_MAP:
-      if (!tch.dragging) toggleWeather();
-      else glideAt = millis() + 5000;   // glide back to "now" after 5 seconds
+    case T_CTL:
+      ctlTouchUp(x, y);
       break;
     case T_SLIDER:
       if (tch.sliderRow == SR_CHIRP) {
@@ -1580,8 +1563,7 @@ void handleTouch() {
 // ================================================================
 uint32_t lastMarquee = 0, marqueePauseUntil = 0, toastUntil = 0;
 int lastBarPx = -1, lastSec = -1;
-uint32_t lastMapDraw = 0, lastWxStep = 0, lastBriAt = 0;
-int64_t lastMapMinute = -1;
+uint32_t lastBriAt = 0;
 int prevStopped = -1;          // -1 = not known yet
 uint32_t stoppedAt = 0;
 float briSmooth = -1;
@@ -1610,21 +1592,30 @@ bool currentUtc(int64_t &out) {
   return false;
 }
 
-// When music stops for 5 seconds: slide to the map. When it starts again: back to Now Playing.
+// Nothing playing for 30 seconds: slide to the Control center. Music starts: back to Now Playing,
+// but only once the screen has been left alone for 10 seconds (never while you're using it).
+// At start-up with nothing playing, the Control center is the first page.
+bool backPending = false;
 void autoSwitch(uint32_t now) {
   if (!nf.pcOk) return;
   int stopped = (!ui.active || !ui.playing) ? 1 : 0;
+  bool quiet = !tch.down && now - lastActivity > 10000 && !ui.plOpen && !ui.locOpen && !ctl.panel &&
+               !ctl.pairState && ctl.confirm < 0;
+  if (prevStopped == -1) {                 // first answer from the PC
+    prevStopped = stopped;
+    if (stopped && ui.page == 0 && !tch.down) { ui.page = 1; drawAll(); }
+    return;
+  }
   if (stopped != prevStopped) {
-    if (stopped) stoppedAt = now ? now : 1;
-    else {
-      stoppedAt = 0;
-      if (prevStopped == 1 && ui.page == 1 && !tch.down && !ui.locOpen) slideTo(0, -1);
-    }
+    if (stopped) { stoppedAt = now ? now : 1; backPending = false; }
+    else { stoppedAt = 0; backPending = ui.page == 1; }
     prevStopped = stopped;
   }
-  if (stoppedAt && now - stoppedAt > 5000) {
-    stoppedAt = 0;
-    if (ui.page == 0 && !tch.down && !ui.plOpen && !ui.locOpen) slideTo(1, 1);
+  if (backPending && !stopped && ui.page == 1 && quiet) { backPending = false; slideTo(0, -1); }
+  if (backPending && ui.page != 1) backPending = false;
+  if (stoppedAt && now - stoppedAt > 30000) {
+    if (ui.page != 0) stoppedAt = 0;
+    else if (quiet) { stoppedAt = 0; slideTo(1, 1); }
   }
 }
 
@@ -1903,46 +1894,6 @@ void animateHalo(uint32_t now) {
   }
 }
 
-void animateMap(uint32_t now) {
-  int64_t utc;
-  bool ok = currentUtc(utc);
-  // weather panel slide
-  if (ui.wxPos != wxTarget) {
-    float step = (now - lastWxStep) / 300.0f;
-    if (step > 0.25f) step = 0.25f;
-    ui.wxPos += ui.wxPos < wxTarget ? step : -step;
-    if (ui.wxPos > 1) ui.wxPos = 1;
-    if (ui.wxPos < 0) ui.wxPos = 0;
-    if (fabsf(ui.wxPos - wxTarget) < 0.02f) ui.wxPos = wxTarget;
-    drawRegion(0, WX_Y - 2, WX_W + WX_X_OPEN + 4, WX_H + 4);
-  }
-  lastWxStep = now;
-  if (wxTarget > 0.5f && !tch.down && now - wxOpenedAt > 10000) wxTarget = 0;   // hide after 10 s
-
-  // glide back to "now" 5 s after a time drag
-  if (!tch.dragging && ui.mapOffMin != 0 && glideAt && (int32_t)(now - glideAt) >= 0) {
-    if (!gliding) { gliding = true; glideFrom = ui.mapOffMin; glideT0 = now; }
-    float t = (now - glideT0) / 1200.0f;
-    if (t >= 1) { ui.mapOffMin = 0; gliding = false; glideAt = 0; }
-    else {
-      float e = t < 0.5f ? 4 * t * t * t : 1 - powf(-2 * t + 2, 3) / 2;   // ease in-out
-      ui.mapOffMin = glideFrom * (1 - e);
-    }
-    mapDirty = true;
-  }
-
-  // redraw the whole map when dragged, every 30 s (the sun moves), and when the minute changes
-  int64_t minute = ok ? (utc + ui.tzoff) / 60 : -1;
-  if (mapDirty || minute != lastMapMinute || now - lastMapDraw > 30000 || ok != ui.timeValid) {
-    mapDirty = false;
-    lastMapMinute = minute;
-    lastMapDraw = now;
-    ui.timeValid = ok;
-    if (ok) ui.utc = utc;
-    drawAll();
-  }
-}
-
 void animate() {
   uint32_t now = millis();
 
@@ -1951,8 +1902,8 @@ void animate() {
   if (ui.durMs > 0 && pos > ui.durMs) pos = ui.durMs;
   ui.posMs = pos;
 
-  // time (the map page sets it itself, so the whole screen uses one moment)
-  if (ui.page != 1) {
+  // time
+  {
     int64_t utc;
     ui.timeValid = currentUtc(utc);
     if (ui.timeValid) ui.utc = utc;
@@ -1976,7 +1927,6 @@ void animate() {
   if (nf.full) {
     nf.full = false; nf.icons = false; nf.top = false;
     lastBarPx = -1;
-    lastMapDraw = now;
     drawAll();
   }
   if (nf.toastNew) {
@@ -1986,12 +1936,14 @@ void animate() {
     drawAll();
   }
   if (ui.toastOn && now > toastUntil) { ui.toastOn = false; drawAll(); }
+  govService(now);          // Govee lights (Control center)
+  ctlTimers(now);
   if (ui.plOpen || ui.locOpen || ui.otaProgress >= 0) return;
 
   autoSwitch(now);
   if (nf.top) { nf.top = false; drawRegion(0, 0, SCR_W, TOP_H); }
 
-  if (ui.page == 1) { animateMap(now); return; }
+  if (ui.page == 1) animateControl(now);
 
   // ---- smooth list scrolling ----
   static uint32_t lastScrollDraw = 0;
@@ -2030,7 +1982,7 @@ void animate() {
   if (ui.active && ui.playing) lastMusicAt = now;
   if (!lastMusicAt) lastMusicAt = now;
   {
-    bool want = ui.idleOn && ui.page == 0 && !ui.status[0] && !ui.plOpen && !ui.locOpen && now - lastMusicAt > 300000UL;
+    bool want = ui.idleOn && (ui.page == 0 || (ui.page == 1 && !ctl.panel && !ctl.pairState && ctl.confirm < 0)) && !ui.status[0] && !ui.plOpen && !ui.locOpen && now - lastMusicAt > 300000UL;
     float target = want ? 1 : 0;
     static uint32_t lastIdleDraw = 0, lastIdleMin = 0;
     if (ui.idleP != target) {
@@ -2201,6 +2153,10 @@ void setup() {
   ui.vizSens = constrain(prefs.getInt("vsens", 1), 0, 2);
   ui.lightMode = constrain(prefs.getInt("lmode", 0), 0, 1);
   ui.idleOn = prefs.getBool("idle", false);
+  prefs.getString("tok", ctl.tok, sizeof(ctl.tok));
+  ctl.follow = prefs.getBool("lfol", false);
+  ctl.gBri = constrain(prefs.getInt("lbri", 80), 1, 100);
+  ctl.gSw = constrain(prefs.getInt("lsw", 0), 0, 7);
   ui.upNextOn = prefs.getBool("upnx", true);
   ui.term = prefs.getBool("term", false);
   ui.dimOn = prefs.getBool("dim", true);

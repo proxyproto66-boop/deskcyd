@@ -106,8 +106,15 @@ uint32_t fastPollUntil = 0, lyrRetryAt = 0;
 uint32_t perfFrames = 0, perfDrawUs = 0, perfAt = 0;
 void runCmd(const char *cmd);
 bool ctlNetFetchTiles(const char *ver);
+bool ctlApplyTiles(const String &body, const char *ver, bool save);
 void ctlNetRunTile(const char *id);
 void ctlNetPairPoll();
+void ctlNetStats();
+void ctlNetRokuList();
+void ctlNetRoku(const char *arg, bool app);
+void ctlNetHold(const char *id);
+void ctlNetPrinterCmd(int slot, const char *act);
+void ctlNetPrinters();
 
 // ---------- smooth scrolling lists (Settings, playlists, locations) ----------
 // The finger moves the list directly; let go and it keeps gliding, slowing down. Pulled past
@@ -644,6 +651,12 @@ void pollPC() {
   if (bg != ui.bg && strcmp(tid, nf.tid) == 0 && !nf.pendText) { ui.bg = bg; nf.full = true; }
   uint32_t lc = doc["lc"] | 0xFFFFFFu;
   ui.lightRGB = lc;
+  ui.lightRGB2 = doc["lc2"] | 0xFFD9A8u;
+  if (doc["pc"].is<JsonArray>()) {              // PC stats tile numbers
+    int c = doc["pc"][0] | -1, g = doc["pc"][1] | -1, r = doc["pc"][2] | -1, t = doc["pc"][3] | -1;
+    if (c != pcs.cpu || g != pcs.gpu || r != pcs.ramPct) ctl.netDirty = true;
+    pcs.cpu = c; pcs.gpu = g; pcs.ramPct = r; pcs.gtemp = t;
+  }
   if (now > likeOverrideUntil) {
     int liked = doc["liked"] | -1;
     if (liked != ui.liked) { ui.liked = liked; nf.icons = true; }
@@ -887,6 +900,20 @@ void runCmd(const char *cmd) {
     fetchLocList(cmd + 4);
   } else if (strncmp(cmd, "tile:", 5) == 0) {
     ctlNetRunTile(cmd + 5);
+  } else if (strncmp(cmd, "hold:", 5) == 0) {
+    ctlNetHold(cmd + 5);
+  } else if (strcmp(cmd, "stats") == 0) {
+    ctlNetStats();
+  } else if (strcmp(cmd, "rklist") == 0) {
+    ctlNetRokuList();
+  } else if (strncmp(cmd, "rk:", 3) == 0) {
+    ctlNetRoku(cmd + 3, false);
+  } else if (strncmp(cmd, "rka:", 4) == 0) {
+    ctlNetRoku(cmd + 4, true);
+  } else if (strncmp(cmd, "pr:", 3) == 0) {
+    int slot = atoi(cmd + 3);
+    const char *act = strchr(cmd + 3, ':');
+    if (act) ctlNetPrinterCmd(slot, act + 1);
   }
 }
 
@@ -896,6 +923,7 @@ void netTask(void *) {
     netBeat = millis();
     if (WiFi.status() != WL_CONNECTED) { vTaskDelay(pdMS_TO_TICKS(200)); continue; }
     listenForBeacon();
+    ctlNetPrinters();          // 3D printers (each one is asked every few seconds; works without the PC)
     if (!haveServer) { vTaskDelay(pdMS_TO_TICKS(50)); continue; }
     if (serviceCmds()) lastPoll = millis() - 250;
     ctlNetPairPoll();
@@ -1089,6 +1117,7 @@ void settingsTap(int x, int y) {
     case SR_RING: ui.ringColor = (ui.ringColor + 1) % RING_COLORS; prefs.putInt("ring", ui.ringColor); break;
     case SR_UPNEXT: ui.upNextOn = !ui.upNextOn; prefs.putBool("upnx", ui.upNextOn); break;
     case SR_TERM: setTerm(!ui.term); break;
+    case SR_DB: ui.dbOn = !ui.dbOn; prefs.putBool("dbm", ui.dbOn); break;
     case SR_IDLE: ui.idleOn = !ui.idleOn; prefs.putBool("idle", ui.idleOn); lastMusicAt = millis(); break;
     case SR_SENS: ui.vizSens = (ui.vizSens + 1) % 3; prefs.putInt("vsens", ui.vizSens); break;
     case SR_FIRMWARE:
@@ -1663,6 +1692,7 @@ void readViz(uint32_t now) {
     if (len >= 3 + VIZ_BANDS && buf[0] == 'V' && buf[1] == '2') {          // 24 levels + bass hit
       for (int k = 0; k < VIZ_BANDS; k++) vizTarget[k] = buf[2 + k] / 255.0f;
       vizKick = buf[2 + VIZ_BANDS] / 255.0f;
+      if (len >= 4 + VIZ_BANDS) ui.db = buf[3 + VIZ_BANDS] / 255.0f * 60 - 60;   // decibel meter
       vizLastAt = now;
       ui.vizLive = true;
     } else if (len >= 38 && buf[0] == 'V' && buf[1] == 'Z') {              // older PC app: 36 levels
@@ -2001,6 +2031,13 @@ void animate() {
     if (nf.shrep) { nf.shrep = false; redrawShrep(); }
     if (nf.upnext) { nf.upnext = false; redrawUpNext(); }
     animateHalo(now);
+    // decibel meter (top left)
+    static uint32_t lastDb = 0;
+    static int dbShown = -999;
+    if (ui.dbOn && now - lastDb >= 70) {
+      int v = ui.vizLive ? (int)lroundf(ui.db) : -999;
+      if (v != dbShown) { dbShown = v; lastDb = now; drawRegion(0, 0, 150, TOP_H); }
+    }
     // progress bar: redraw when it moves a pixel or the seconds change
     int show = ui.scrubbing ? ui.scrubMs : ui.coverScrub ? ui.coverScrubMs : ui.posMs;
     int px = ui.durMs > 0 ? (int)((int64_t)BAR_W * show / ui.durMs) : 0;
@@ -2153,6 +2190,21 @@ void setup() {
   ui.vizSens = constrain(prefs.getInt("vsens", 1), 0, 2);
   ui.lightMode = constrain(prefs.getInt("lmode", 0), 0, 1);
   ui.idleOn = prefs.getBool("idle", false);
+  ui.dbOn = prefs.getBool("dbm", true);
+  {   // the last tiles from the PC, so lights, timers and printers work even before the PC answers
+    size_t n = prefs.getBytesLength("tiles");
+    if (n > 0 && n < 16000) {
+      char *b = (char *)heap_caps_malloc(n + 1, MALLOC_CAP_SPIRAM);
+      if (b) {
+        prefs.getBytes("tiles", b, n);
+        b[n] = 0;
+        char v[12] = "";
+        prefs.getString("tilesv", v, sizeof(v));
+        ctlApplyTiles(String(b), v, false);
+        heap_caps_free(b);
+      }
+    }
+  }
   prefs.getString("tok", ctl.tok, sizeof(ctl.tok));
   ctl.follow = prefs.getBool("lfol", false);
   ctl.gBri = constrain(prefs.getInt("lbri", 80), 1, 100);

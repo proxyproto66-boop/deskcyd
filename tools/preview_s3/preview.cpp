@@ -79,24 +79,63 @@ int main() {
   renderScreen(c, s); save(c, "splash.ppm");
   s.splash = -1;
 
-  // map: Friday Nov 27 2026, 4:30 PM in Worcester (21:30 UTC)
+  // Control center: Friday Nov 27 2026, 4:30 PM in Worcester (21:30 UTC)
+  s.active = false; s.playing = false;
   s.page = 1; s.timeValid = true; s.utc = 1795815000; s.tzoff = -5 * 3600;
-  renderScreen(c, s); save(c, "map.ppm");
-
   Weather &w = s.wx;
-  w.valid = true; strcpy(w.city, "Worcester"); w.lat = 42.26f; w.lon = -71.80f;
-  w.t = 1.2f; w.hi = 4.0f; w.lo = -3.5f; w.code = 2; w.day = true; w.nh = 4;
-  int hrs[4] = {17, 18, 19, 20}, codes[4] = {2, 3, 61, 71};
-  float ts[4] = {0.5f, -0.4f, -1.0f, -1.8f};
-  for (int i = 0; i < 4; i++) { w.h[i].hour = hrs[i]; w.h[i].code = codes[i]; w.h[i].day = i == 0; w.h[i].t = ts[i]; }
-  s.wxPos = 1;
-  renderScreen(c, s); save(c, "map-weather.ppm");
-
-  s.wxPos = 0; s.mapOffMin = 200;
-  renderScreen(c, s); save(c, "map-later.ppm");
-  s.mapOffMin = -420;
-  renderScreen(c, s); save(c, "map-earlier.ppm");
-  s.mapOffMin = 0;
+  w.valid = true; strcpy(w.city, "Worcester"); w.t = 1.2f; w.code = 2; w.day = true;
+  ctl.loaded = true; ctl.n = 0;
+  renderScreen(c, s); save(c, "control-empty.ppm");
+  struct { const char *id, *lb, *sb, *bd; char k; int ic; uint16_t col; bool w, on, bz; } T[] = {
+    {"a", "Lights", "", "", 'l', IC_BULB, rgb(255, 217, 168), false, false, false},
+    {"b", "WH-1000XM4", "Connected", "80%", 'a', IC_PHONES, rgb(90, 162, 255), false, true, false},
+    {"c", "Performance", "Balanced", "", 'a', IC_BOLT, rgb(179, 140, 255), false, false, false},
+    {"d", "Focus timer", "", "", 'm', IC_TIMER, rgb(79, 195, 201), false, false, false},
+    {"e", "CAD mode", "Fusion, lights, max power", "", 'a', IC_CUBE, rgb(242, 153, 74), true, false, false},
+    {"f", "Game mode", "Scene", "", 'a', IC_PAD, rgb(255, 126, 182), false, false, false},
+    {"g", "Bambu Studio", "Bambu Studio", "", 'a', IC_APP, rgb(30, 215, 96), false, false, false},
+    {"h", "Chill mix", "Spotify", "", 'a', IC_NOTE, rgb(30, 215, 96), false, false, false},
+    {"i", "Screenshot", "win+shift+s", "", 'a', IC_KEYS, rgb(185, 188, 196), false, false, false},
+    {"j", "Projects", "Projects", "", 'a', IC_FOLDER, rgb(90, 162, 255), false, false, false},
+    {"k", "Connecting", "Connecting...", "", 'a', IC_PHONES, rgb(90, 162, 255), false, false, true},
+  };
+  ctl.n = sizeof(T) / sizeof(T[0]);
+  for (int i = 0; i < ctl.n; i++) {
+    CtlTile &t = ctl.t[i];
+    memset(&t, 0, sizeof(t));
+    strcpy(t.id, T[i].id); strcpy(t.lb, T[i].lb); strcpy(t.sb, T[i].sb); strcpy(t.bd, T[i].bd);
+    t.k = T[i].k; t.ic = T[i].ic; t.c = T[i].col; t.w = T[i].w; t.on = T[i].on; t.bz = T[i].bz; t.min = 25;
+  }
+  ctl.t[3].tLeft = 754000;
+  ctl.nb = 2; ctl.b[0].ip = 1; ctl.b[1].ip = 2;
+  ctl.b[0].on = ctl.b[1].on = true; ctl.b[0].rgb = ctl.b[1].rgb = SWATCH_RGB[0]; ctl.gBri = 80;
+  ctl.b[1].bri = 45; ctl.b[1].rgb = SWATCH_RGB[6];
+  ctlLayout();
+  renderScreen(c, s); save(c, "control.ppm");
+  ctl.pressed = 1; ctl.pressK = 0.93f;
+  renderScreen(c, s); save(c, "control-press.ppm");
+  ctl.pressed = -1; ctl.pressK = 1;
+  ctl.panel = 1;
+  renderScreen(c, s); save(c, "control-lights.ppm");
+  ctl.panel = 2; ctl.sync = false;
+  renderScreen(c, s); save(c, "control-eachbulb.ppm");
+  ctl.panel = 0; ctl.sync = true;
+  ctl.pairState = 1; strcpy(ctl.pairCode, "4821");
+  renderScreen(c, s); save(c, "control-pair.ppm");
+  ctl.pairState = 0;
+  ctl.confirm = 2;
+  renderScreen(c, s); save(c, "control-confirm.ppm");
+  ctl.confirm = -1;
+  // icon sheet: every icon on one page
+  ctl.n = IC_COUNT > 12 ? 12 : IC_COUNT;
+  for (int i = 0; i < ctl.n; i++) { ctl.t[i].ic = i; ctl.t[i].k = 'a'; ctl.t[i].w = false; ctl.t[i].bz = false; strcpy(ctl.t[i].lb, CTL_ICON_NAMES[i]); ctl.t[i].sb[0] = 0; ctl.t[i].bd[0] = 0; ctl.t[i].on = i % 2; }
+  ctlLayout();
+  renderScreen(c, s); save(c, "control-icons1.ppm");
+  for (int i = 0; i < IC_COUNT - 12; i++) { ctl.t[i].ic = 12 + i; strcpy(ctl.t[i].lb, CTL_ICON_NAMES[12 + i]); }
+  ctl.n = IC_COUNT - 12;
+  ctlLayout();
+  renderScreen(c, s); save(c, "control-icons2.ppm");
+  ctl.n = 0;
 
   s.page = 2; strcpy(s.ssid, "HomeWiFi"); s.appVer = 19;
   renderScreen(c, s); save(c, "settings.ppm");

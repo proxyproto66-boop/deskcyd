@@ -117,7 +117,12 @@ void ctlNetPrinterCmd(int slot, const char *act);
 void ctlNetPrinters();
 void netVoice();
 int voiceLen = 0;                // samples to send
-uint32_t voiceUntil = 0;         // when the voice result card goes away
+uint32_t voiceUntil = 0;         // when the Jarvis screen goes back to the page
+uint32_t voiceAt = 0;            // last message from the PC about a wake word command
+uint8_t voiceMsgId = 0;
+uint32_t wakeAckAt = 0;          // last "I'm listening" from the PC
+void voiceShow(JsonDocument &d);
+void voiceCancel();
 
 // ---------- smooth scrolling lists (Settings, playlists, locations) ----------
 // The finger moves the list directly; let go and it keeps gliding, slowing down. Pulled past
@@ -208,6 +213,32 @@ IPAddress serverIP;
 uint16_t serverPort = PC_PORT_MANUAL;
 volatile bool haveServer = false;
 int failCount = 0;
+
+// ---------- wake word: the mic streams to the PC (sent from the mic task) ----------
+#define VOICE_PORT 47802
+WiFiUDP micUdp;                                  // used only by the mic task
+portMUX_TYPE micMux = portMUX_INITIALIZER_UNLOCKED;
+uint8_t micDstIp[4] = {0, 0, 0, 0};
+char micDstTok[40] = "";
+void micSend(const int16_t *s, int n) {
+  static uint8_t pkt[3 + 40 + 1024];
+  uint8_t ip[4];
+  char tok[40];
+  portENTER_CRITICAL(&micMux);
+  memcpy(ip, micDstIp, 4);
+  memcpy(tok, micDstTok, 40);
+  portEXIT_CRITICAL(&micMux);
+  tok[39] = 0;
+  if (!ip[0] || !tok[0]) return;
+  int tl = strlen(tok);
+  if (n > 512) n = 512;
+  pkt[0] = 'M'; pkt[1] = '1'; pkt[2] = tl;
+  memcpy(pkt + 3, tok, tl);
+  memcpy(pkt + 3 + tl, s, n * 2);
+  micUdp.beginPacket(IPAddress(ip[0], ip[1], ip[2], ip[3]), VOICE_PORT);
+  micUdp.write(pkt, 3 + tl + n * 2);
+  micUdp.endPacket();
+}
 
 // command queue: main loop -> network task
 #define CMDQ 8
@@ -1222,6 +1253,13 @@ void onTouchDown(int x, int y) {
   tch.dragging = false;
   if (ui.otaProgress >= 0) return;
 
+  if (ui.voice) {                        // Jarvis screen: a tap closes it
+    if (ui.voiceWake && ui.voice != 3) voiceCancel();
+    ui.voice = 0;
+    ui.voiceWake = false;
+    drawAll();
+    return;
+  }
   if (ui.locOpen) {
     if (x > CLOSE_CX - 40 && y < PL_TOP - 4) { chirp(); closeLocPicker(); return; }
     if (x < 90 && y < PL_TOP - 4 && ui.locLevel > 0 && !ui.locLoading) { chirp(); locRequest(ui.locLevel - 1); return; }
@@ -1242,7 +1280,7 @@ void onTouchDown(int x, int y) {
     tch.kind = T_MIC;
     tch.swipeOk = false;
     chirp();
-    if (sound::micStart()) { ui.voice = 1; ui.heard[0] = 0; drawAll(); }
+    if (sound::micStart()) { ui.voice = 1; ui.voiceWake = false; ui.heard[0] = 0; ui.voiceNow = millis(); drawAll(); }
     else { tch.kind = T_NONE; showToast("Microphone isn't available"); }
     return;
   }
@@ -1553,7 +1591,15 @@ void onTouchUp() {
       break;
     case T_MIC: {
       int n = sound::micStop();
-      if (n < MIC_RATE * 35 / 100) { ui.voice = 0; showToast("Hold the mic while you talk"); }
+      if (n < MIC_RATE * 35 / 100) {     // a quick tap: wake word on / off
+        ui.voice = 0;
+        ui.wakeOn = !ui.wakeOn;
+        prefs.putBool("wake", ui.wakeOn);
+        char m[48];
+        if (ui.wakeOn) snprintf(m, sizeof(m), "Say \"%s\" anytime", ui.wakeName);
+        else strcpy(m, "Wake word off");
+        showToast(m);
+      }
       else { voiceLen = n; ui.voice = 2; queueCmd("voice"); }
       drawAll();
       break;
@@ -1705,13 +1751,75 @@ void updateGlow(uint32_t now) {
   glow::update(k);
 }
 
+// ---------- wake word messages from the PC (same UDP port as the visualizer) ----------
+void voiceCancel() {                     // tapped the Jarvis screen away: tell the PC to drop it
+  if (!haveServer || !ctl.tok[0]) return;
+  uint8_t pkt[44];
+  int tl = strlen(ctl.tok);
+  if (tl > 39) tl = 39;
+  pkt[0] = 'M'; pkt[1] = 'C'; pkt[2] = tl;
+  memcpy(pkt + 3, ctl.tok, tl);
+  vizUdp.beginPacket(serverIP, VOICE_PORT);
+  vizUdp.write(pkt, 3 + tl);
+  vizUdp.endPacket();
+}
+
+void voicePacket(const uint8_t *buf, int len, uint32_t now) {     // mtx held (main loop)
+  char k = buf[1];
+  if (k == 'A') {                        // the PC is listening for the wake word
+    wakeAckAt = now;
+    if (len > 2) {
+      int n = len - 2 > 23 ? 23 : len - 2;
+      memcpy(ui.wakeName, buf + 2, n);
+      ui.wakeName[n] = 0;
+    }
+    return;
+  }
+  if (sound::micOn || tch.kind == T_MIC || ui.otaProgress >= 0) return;     // busy with hold-to-talk
+  if (k == '1') {                        // wake word heard: open the Jarvis screen
+    if (ui.voice == 1 && ui.voiceWake) return;
+    ui.voice = 1;
+    ui.voiceWake = true;
+    ui.heard[0] = 0;
+    ui.voiceMsg[0] = 0;
+    ui.voiceNow = now;
+    voiceAt = now;
+    lastActivity = now;                  // wake the backlight if it was dimmed
+    chirp();
+    drawAll();
+    return;
+  }
+  if (!ui.voice || !ui.voiceWake) return;
+  voiceAt = now;
+  if (k == '4') {                        // live transcript
+    int n = len - 2 > (int)sizeof(ui.heard) - 1 ? (int)sizeof(ui.heard) - 1 : len - 2;
+    memcpy(ui.heard, buf + 2, n);
+    ui.heard[n] = 0;
+  } else if (k == '2') {
+    ui.voice = 2;
+  } else if (k == '0') {                 // nothing said
+    ui.voice = 0;
+    ui.voiceWake = false;
+    drawAll();
+  } else if (k == '3' && len > 3) {      // the answer
+    if (ui.voice == 3 && buf[2] == voiceMsgId) return;           // a repeat
+    voiceMsgId = buf[2];
+    JsonDocument d;
+    if (deserializeJson(d, (const char *)(buf + 3), len - 3)) return;
+    voiceShow(d);
+    drawAll();
+  }
+}
+
 // ---------- visualizer levels from the PC (UDP, ~30 per second) ----------
 void readViz(uint32_t now) {
   int n = vizUdp.parsePacket();
   while (n > 0) {
-    uint8_t buf[64];
+    uint8_t buf[600];
     int len = vizUdp.read(buf, sizeof(buf));
-    if (len >= 3 + VIZ_BANDS && buf[0] == 'V' && buf[1] == '2') {          // 24 levels + bass hit
+    if (len >= 2 && buf[0] == 'W') {
+      voicePacket(buf, len, now);
+    } else if (len >= 3 + VIZ_BANDS && buf[0] == 'V' && buf[1] == '2') {          // 24 levels + bass hit
       for (int k = 0; k < VIZ_BANDS; k++) vizTarget[k] = buf[2 + k] / 255.0f;
       vizKick = buf[2 + VIZ_BANDS] / 255.0f;
       if (len >= 4 + VIZ_BANDS) ui.db = buf[3 + VIZ_BANDS] / 255.0f * 60 - 60;   // decibel meter
@@ -1946,6 +2054,29 @@ void animateHalo(uint32_t now) {
   }
 }
 
+// keep the mic streaming to the PC while the wake word is on (and a paired PC is around)
+void wakeService(uint32_t now) {
+  static uint32_t lastSet = 0;
+  bool want = ui.wakeOn && haveServer && ctl.tok[0] && WiFi.status() == WL_CONNECTED && ui.otaProgress < 0 && ui.splash < 0;
+  if (want && now - lastSet > 500) {
+    lastSet = now;
+    portENTER_CRITICAL(&micMux);
+    for (int i = 0; i < 4; i++) micDstIp[i] = serverIP[i];
+    strncpy(micDstTok, ctl.tok, 39);
+    micDstTok[39] = 0;
+    portEXIT_CRITICAL(&micMux);
+  }
+  if (want != sound::wakeOn) {
+    if (want) sound::wakeStart();
+    else sound::wakeStop();
+  }
+  bool live = want && wakeAckAt && now - wakeAckAt < 6000;
+  if (live != ui.wakeLive) {
+    ui.wakeLive = live;
+    if (!ui.voice) drawRegion(MIC_CX - 20, 0, 40, 36);
+  }
+}
+
 void animate() {
   uint32_t now = millis();
 
@@ -1988,16 +2119,25 @@ void animate() {
     drawAll();
   }
   if (ui.toastOn && now > toastUntil) { ui.toastOn = false; drawAll(); }
-  // voice card: live mic level while listening, dots while thinking, then the result for a moment
+  // Jarvis screen: the orb follows your voice, spins while it works, then back to the page
   {
-    static uint32_t lastVoiceDraw = 0;
-    if ((ui.voice == 1 || ui.voice == 2) && now - lastVoiceDraw >= 50) {
-      lastVoiceDraw = now;
-      ui.micLevel = sound::micLevel;
-      drawRegion(0, 216, SCR_W, 96);
+    static uint32_t lastVoiceDraw = 0, lastOrbT = 0;
+    if (ui.voice) {
+      float dt = (now - lastOrbT) / 1000.0f;
+      if (dt > 0.1f) dt = 0.1f;
+      lastOrbT = now;
+      ui.orbA += dt * (ui.voice == 2 ? 2.6f : ui.voice == 3 ? 1.2f : 0.7f);
+      if (ui.orbA > 628.3f) ui.orbA -= 628.3f;
+      float target = ui.voice == 1 ? sound::micLevel : 0;
+      ui.micLevel += (target - ui.micLevel) * (dt * 12 > 1 ? 1 : dt * 12);
+      if (now - lastVoiceDraw >= 33) { lastVoiceDraw = now; ui.voiceNow = now; drawAll(); }
+    } else {
+      lastOrbT = now;
     }
-    if (ui.voice == 3 && (int32_t)(now - voiceUntil) >= 0) { ui.voice = 0; drawAll(); }
+    if (ui.voice == 3 && (int32_t)(now - voiceUntil) >= 0) { ui.voice = 0; ui.voiceWake = false; drawAll(); }
+    if (ui.voiceWake && (ui.voice == 1 || ui.voice == 2) && now - voiceAt > 15000) { ui.voice = 0; ui.voiceWake = false; drawAll(); }
   }
+  wakeService(now);
   govService(now);          // Govee lights (Control center)
   ctlTimers(now);
   if (ui.plOpen || ui.locOpen || ui.otaProgress >= 0) return;
@@ -2239,6 +2379,7 @@ void setup() {
   }
   prefs.getString("tok", ctl.tok, sizeof(ctl.tok));
   ctl.follow = prefs.getBool("lfol", false);
+  ui.wakeOn = prefs.getBool("wake", true);
   ctl.gBri = constrain(prefs.getInt("lbri", 80), 1, 100);
   ctl.gSw = constrain(prefs.getInt("lsw", 0), 0, 7);
   ui.upNextOn = prefs.getBool("upnx", true);
@@ -2265,6 +2406,7 @@ void setup() {
   if (!i2cBegin()) Serial.println("I2C setup failed");
   if (!touch::begin()) Serial.println("touch setup failed");
   if (!sound::begin()) Serial.println("speaker setup failed (tap sound off)");
+  sound::micSink = micSend;
   glow::sendGRBW(0, 0, 0, 0);
   i2cScan();          // diagnostics for the serial log
 

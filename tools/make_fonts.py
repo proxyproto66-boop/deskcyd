@@ -29,6 +29,8 @@ if PROFILE == "s3":   # 3.5" 480x320 board: everything about a third bigger
         ("F_TITLE", 27, 700, 32, 126),
         ("F_LARGE", 40, 600, 32, 126),
         ("F_TEMP", 56, 300, 45, 58),
+        ("F_LABEL", 15, 700, 32, 126),   # Control center tile names
+        ("F_SUB", 13, 500, 32, 126),     # their second line
     ]
 
 

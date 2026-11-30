@@ -44,6 +44,7 @@ int main() {
   // fake visualizer levels
   s.vizLive = true;
   for (int k = 0; k < VIZ_BANDS; k++) s.ring[k] = 0.15f + 0.8f * (1 - k / 36.0f) * (0.6f + 0.4f * sinf(k * 1.3f));
+  s.vizLive = true; s.db = -9;
   renderScreen(c, s); save(c, "nowplaying.ppm");
 
   // lyrics view (made-up lines drawn as 4-bit pictures)
@@ -126,6 +127,40 @@ int main() {
   ctl.confirm = 2;
   renderScreen(c, s); save(c, "control-confirm.ppm");
   ctl.confirm = -1;
+  // hub tiles and panels: printer, Roku, PC stats
+  {
+    CtlTile &t = ctl.t[9];
+    strcpy(t.id, "p1"); strcpy(t.lb, "SV08"); t.k = 'p'; t.ic = IC_CUBE; t.c = rgb(242, 153, 74); t.sb[0] = 0;
+    CtlTile &u = ctl.t[10];
+    memset(&u, 0, sizeof(u));
+    strcpy(u.id, "s1"); strcpy(u.lb, "PC"); u.k = 's'; u.ic = IC_CHIP; u.c = rgb(118, 185, 0); u.bz = false;
+    nprn = 1; strcpy(prn[0].id, "p1"); strcpy(prn[0].ip, "192.168.1.60"); prn[0].seen = true;
+    prn[0].st = PS_PRINTING; prn[0].prog = 0.43f; prn[0].dur = 3100; prn[0].eta = 4320;
+    strcpy(prn[0].file, "voron_toolhead_ABS_v3.gcode"); prn[0].nt = 4; prn[0].active = 1;
+    float tt[4] = {150, 250, 0, 0}, tv[4] = {149.6f, 250.3f, 24, 25};
+    for (int i = 0; i < 4; i++) { prn[0].t[i] = tv[i]; prn[0].tt[i] = tt[i]; }
+    prn[0].bed = 99.8f; prn[0].bedT = 100; prn[0].layer = 87; prn[0].layers = 212;
+    pcs.cpu = 23; pcs.gpu = 41; pcs.ramPct = 54;
+    ctlLayout();
+    renderScreen(c, s); save(c, "control-hub.ppm");
+    ctl.panel = 4; ctl.pslot = 0;
+    renderScreen(c, s); save(c, "control-printer.ppm");
+    nrk = 2; rkLoaded = true;
+    memset(rk, 0, sizeof(rk));
+    strcpy(rk[0].n, "Living Room TV"); rk[0].on = true; rk[0].tv = true; strcpy(rk[0].app, "Netflix");
+    strcpy(rk[1].n, "Bedroom"); rk[1].on = false;
+    const char *apps[] = {"Netflix", "YouTube", "Plex", "Prime Video", "Disney+", "Hulu"};
+    for (int i = 0; i < 6; i++) { strcpy(rk[0].appN[i], apps[i]); sprintf(rk[0].appId[i], "%d", i); }
+    rk[0].na = 6;
+    ctl.panel = 3;
+    renderScreen(c, s); save(c, "control-roku.ppm");
+    pcs.ok = true; pcs.clk = 4.6f; pcs.ram = 17.2f; pcs.ramT = 31.9f; pcs.vram = 5.1f; pcs.vramT = 12; pcs.gtemp = 58;
+    pcs.gw = 142; pcs.gclk = 2610; pcs.fan = 38; pcs.up = 41; pcs.dn = 2380; pcs.disk = 63; pcs.ctemp = -1;
+    strcpy(pcs.gname, "RTX 4070");
+    ctl.panel = 5;
+    renderScreen(c, s); save(c, "control-pcstats.ppm");
+    ctl.panel = 0;
+  }
   // icon sheet: every icon on one page
   ctl.n = IC_COUNT > 12 ? 12 : IC_COUNT;
   for (int i = 0; i < ctl.n; i++) { ctl.t[i].ic = i; ctl.t[i].k = 'a'; ctl.t[i].w = false; ctl.t[i].bz = false; strcpy(ctl.t[i].lb, CTL_ICON_NAMES[i]); ctl.t[i].sb[0] = 0; ctl.t[i].bd[0] = 0; ctl.t[i].on = i % 2; }

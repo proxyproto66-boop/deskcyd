@@ -36,6 +36,7 @@ import unicodedata
 
 import control
 import hub
+import voice
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1455,6 +1456,23 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, obj, code=200):
         self._send(code, json.dumps(obj).encode(), "application/json")
 
+    def do_POST(self):
+        url = urlparse(self.path)
+        q = parse_qs(url.query)
+        if url.path != "/api/voice":
+            self._send(404, b"no", "text/plain")
+            return
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n) if 0 < n <= 16000 * 2 * 12 else b""
+        if not control.token_ok(q.get("tok", [""])[0]):
+            self._json({"heard": "", "toast": "Pair with your PC first", "pair": True}, 401)
+            return
+        try:
+            self._json(voice.run(body))
+        except Exception as e:
+            print("voice error:", e)
+            self._json({"heard": "", "toast": "Voice didn't work: " + str(e)[:24]})
+
     def do_GET(self):
         url = urlparse(self.path)
         q = parse_qs(url.query)
@@ -1880,6 +1898,7 @@ def main():
 
     control.setup(sys.modules[__name__])      # Control center tiles (before the server answers)
     control.ui.start()
+    voice.setup(sys.modules[__name__])
     threading.Thread(target=media_thread, daemon=True).start()
     threading.Thread(target=media_watchdog, daemon=True).start()
     threading.Thread(target=beacon_thread, daemon=True).start()

@@ -192,6 +192,7 @@ void ctlSyncAgain() {
 // ================================================================
 int timerBeeps = 0;
 uint32_t timerBeepAt = 0;
+uint32_t vTimerEnd = 0;          // a voice timer when there's no Timer tile
 
 void ctlTimerTap(CtlTile &t, uint32_t now) {
   if (t.tRun) { t.tLeft = max(1, ctlTimerLeft(t, now)); t.tRun = false; }
@@ -219,6 +220,12 @@ void ctlTimers(uint32_t now) {
       showToast(m);
       if (ui.page == 1 && !ctl.panel) drawAll();
     }
+  }
+  if (vTimerEnd && (int32_t)(now - vTimerEnd) >= 0) {
+    vTimerEnd = 0;
+    timerBeeps = 6;
+    timerBeepAt = now;
+    showToast("Timer done");
   }
   if (timerBeeps > 0 && (int32_t)(now - timerBeepAt) >= 0) {
     sound::tick(max(ui.chirpVol, 45));
@@ -997,4 +1004,93 @@ void ctlNetPrinters() {
       if (nf.pcOk) ctlNetPrinterThumb(slot, ip, file);
     }
   }
+}
+
+
+// ================================================================
+// Voice commands: send the recording to the PC, then do what it says (network task)
+// ================================================================
+void ctlVoiceDo(JsonArray acts) {            // call with mtx held
+  uint32_t now = millis();
+  for (JsonObject a : acts) {
+    const char *k = a["a"] | "";
+    if (!strcmp(k, "lights")) ctlAllPower((a["on"] | 1) != 0);
+    else if (!strcmp(k, "lightcolor")) ctlAllSwatch(constrain((int)(a["sw"] | 0), 0, 7));
+    else if (!strcmp(k, "lightbri")) {
+      ctl.gBri = constrain((int)(a["v"] | 80), 1, 100);
+      ctl.sync = true;
+      if (!ctlAnyOn()) ctlAllPower(true);
+      ctl.drag = 0;
+      govBriDirty = true;
+      prefs.putInt("lbri", ctl.gBri);
+    } else if (!strcmp(k, "follow")) {
+      ctl.follow = (a["on"] | 0) != 0;
+      prefs.putBool("lfol", ctl.follow);
+      govLastSent = 0xFFFFFFFF;
+      if (!ctl.follow) ctlSyncAgain();
+      else if (!ctlAnyOn()) ctlAllPower(true);
+    } else if (!strcmp(k, "timer")) {
+      int sec = a["sec"] | 0;
+      int ti = -1;
+      for (int i = 0; i < ctl.n; i++) if (ctl.t[i].k == 'm') { ti = i; break; }
+      if (sec <= 0) {
+        vTimerEnd = 0;
+        for (int i = 0; i < ctl.n; i++) if (ctl.t[i].k == 'm') { ctl.t[i].tRun = false; ctl.t[i].tLeft = 0; }
+      } else if (ti >= 0) {
+        ctl.t[ti].tRun = true;
+        ctl.t[ti].tLeft = 0;
+        ctl.t[ti].tEnd = now + (uint32_t)sec * 1000;
+      } else {
+        vTimerEnd = now + (uint32_t)sec * 1000;
+        if (!vTimerEnd) vTimerEnd = 1;
+      }
+    }
+  }
+}
+
+void netVoice() {
+  char tok[40];
+  LOCK();
+  strcpy(tok, ctl.tok);
+  int n = voiceLen;
+  UNLOCK();
+  if (!tok[0]) {
+    LOCK(); ui.voice = 0; nf.full = true; UNLOCK();
+    ctlNetPairStart("");
+    return;
+  }
+  int code = -1;
+  String body;
+  if (httpBegin(String("/api/voice?tok=") + tok, 1500, 30000)) {
+    http.addHeader("Content-Type", "application/octet-stream");
+    code = http.POST((uint8_t *)sound::micBuf, (size_t)n * 2);
+    if (code > 0) { body = http.getString(); http.end(); }
+    else netReset();
+  }
+  JsonDocument d;
+  bool pair = false;
+  LOCK();
+  ui.heard[0] = 0;
+  if (code == 401) {
+    ui.voice = 0;
+    ctl.tok[0] = 0;
+    ctl.tokDirty = true;
+    pair = true;
+  } else if (code == 200 && !deserializeJson(d, body)) {
+    strncpy(ui.heard, d["heard"] | "", sizeof(ui.heard) - 1);
+    strncpy(ui.voiceMsg, d["toast"] | "", sizeof(ui.voiceMsg) - 1);
+    ui.heard[sizeof(ui.heard) - 1] = 0;
+    ui.voiceMsg[sizeof(ui.voiceMsg) - 1] = 0;
+    ctlVoiceDo(d["do"].as<JsonArray>());
+    ui.voice = 3;
+    voiceUntil = millis() + (ui.heard[0] ? 3500 : 2500);
+  } else {
+    strcpy(ui.voiceMsg, code > 0 ? "The PC app needs updating" : "Couldn't reach the PC");
+    ui.voice = 3;
+    voiceUntil = millis() + 2500;
+  }
+  nf.full = true;
+  if (ui.page == 1 && !ctl.panel) ctl.netDirty = true;
+  UNLOCK();
+  if (pair) ctlNetPairStart("");
 }

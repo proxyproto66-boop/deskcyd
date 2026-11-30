@@ -438,47 +438,68 @@ static bool begin() {
   return true;
 }
 
-// ---- microphone: records while the mic button is held ----
+// ---- microphone ----
+// Two users: hold-to-talk records into micBuf; the wake word streams every chunk to the PC
+// through micSink (set by the main sketch). While recording, the stream pauses.
 #define MIC_RATE 16000
 #define MIC_MAX_S 7
 static int16_t *micBuf = nullptr;          // mono, PSRAM
 static volatile int micLen = 0;            // samples recorded
-static volatile bool micOn = false;
+static volatile bool micOn = false;        // hold-to-talk recording
+static volatile bool wakeOn = false;       // streaming to the PC for the wake word
 static volatile float micLevel = 0;        // 0..1, for the screen
+static void (*micSink)(const int16_t *s, int n) = nullptr;   // runs in the mic task
 static TaskHandle_t micTask = nullptr;
+static bool rxOn = false;
+
+static void rxEnable(bool on) {
+  if (on == rxOn || !rxh) return;
+  if (on) i2s_channel_enable(rxh);
+  else i2s_channel_disable(rxh);
+  rxOn = on;
+}
 
 static void micLoop(void *) {
   static int16_t fr[512 * 2];
+  static int16_t mono[512];
   for (;;) {
-    if (!micOn) { ulTaskNotifyTake(pdTRUE, portMAX_DELAY); continue; }
+    if (!micOn && !wakeOn) { micLevel = 0; ulTaskNotifyTake(pdTRUE, portMAX_DELAY); continue; }
     size_t got = 0;
-    if (i2s_channel_read(rxh, fr, sizeof(fr), &got, 100) != ESP_OK || !got) continue;
+    if (i2s_channel_read(rxh, fr, sizeof(fr), &got, 100) != ESP_OK || !got) { delay(5); continue; }
     int n = got / 4;                        // stereo frames
     // the codec puts the mic on one side; use whichever side is louder in this chunk
     int64_t eL = 0, eR = 0;
     for (int i = 0; i < n; i++) { eL += (int32_t)fr[i * 2] * fr[i * 2]; eR += (int32_t)fr[i * 2 + 1] * fr[i * 2 + 1]; }
     int side = eR > eL ? 1 : 0;
     float peak = 0;
-    for (int i = 0; i < n && micLen < MIC_RATE * MIC_MAX_S; i++) {
+    bool rec = micOn;
+    for (int i = 0; i < n; i++) {
       int16_t v = fr[i * 2 + side];
-      micBuf[micLen++] = v;
+      mono[i] = v;
+      if (rec && micLen < MIC_RATE * MIC_MAX_S) micBuf[micLen++] = v;
       float a = fabsf(v) / 32768.0f;
       if (a > peak) peak = a;
     }
     float lvl = sqrtf(peak);
     micLevel = lvl > micLevel ? lvl : micLevel * 0.85f;
-    if (micLen >= MIC_RATE * MIC_MAX_S) micOn = false;
+    if (rec && micLen >= MIC_RATE * MIC_MAX_S) micOn = false;
+    if (!rec && wakeOn && micSink) micSink(mono, n);
   }
 }
 
-static bool micStart() {
+static bool micTaskReady() {
   if (!ok || !rxh) return false;
+  if (!micTask) xTaskCreatePinnedToCore(micLoop, "mic", 4096, NULL, 3, &micTask, 0);
+  return micTask != nullptr;
+}
+
+static bool micStart() {
+  if (!micTaskReady()) return false;
   if (!micBuf) micBuf = (int16_t *)heap_caps_malloc(MIC_RATE * MIC_MAX_S * 2, MALLOC_CAP_SPIRAM);
   if (!micBuf) return false;
-  if (!micTask) xTaskCreatePinnedToCore(micLoop, "mic", 4096, NULL, 3, &micTask, 0);
   micLen = 0;
   micLevel = 0;
-  i2s_channel_enable(rxh);
+  rxEnable(true);
   micOn = true;
   xTaskNotifyGive(micTask);
   return true;
@@ -489,8 +510,24 @@ static int micStop() {
   if (!rxh) return 0;
   micOn = false;
   delay(30);
-  i2s_channel_disable(rxh);
+  if (!wakeOn) rxEnable(false);
   return micLen;
+}
+
+// wake word streaming on / off
+static bool wakeStart() {
+  if (wakeOn) return true;
+  if (!micTaskReady()) return false;
+  rxEnable(true);
+  wakeOn = true;
+  xTaskNotifyGive(micTask);
+  return true;
+}
+static void wakeStop() {
+  if (!wakeOn) return;
+  wakeOn = false;
+  delay(30);
+  if (!micOn) rxEnable(false);
 }
 
 static void tick(int vol) {

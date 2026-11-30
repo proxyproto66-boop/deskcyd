@@ -148,8 +148,8 @@ def _live(t):
         i = hub.kasa.info.get(t.get("host", ""))
         if not i:
             return False, False, (hub.kasa.error or "Looking...") if t.get("host") else "Pick a plug", ""
-        if i.get("off"):
-            return False, False, "Not responding", ""
+        if i.get("err"):
+            return False, False, i["err"].capitalize()[:26], ""
         if i["on"]:
             w = i.get("w")
             return True, False, "On" + (f"  {w:.0f} W" if w is not None else ""), ""
@@ -301,6 +301,8 @@ def run_hold(tid):
         i = hub.kasa.info.get(t.get("host", ""))
         if not i:
             return False, "Plug not found"
+        if i.get("err"):
+            return False, i["name"] + ": " + i["err"]
         parts = []
         if i.get("w") is not None:
             parts.append(f"{i['w']:.0f} W now")
@@ -1113,7 +1115,8 @@ class _Fields:
 
         def rescan():
             hub.kasa.rescan()
-            self.frame.after(5000, fill)
+            v.set("Searching...")
+            self.frame.after(9000, fill)
         self.ttk.Button(f, text="Search again", command=rescan).pack(side="left", padx=4)
         self.getters.append(lambda: ("host", names.get(v.get(), v.get())))
         if self.owner_is_step():

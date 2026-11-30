@@ -433,6 +433,7 @@ static void drawCtlTop(Canvas &c, const UiState &s) {
     snprintf(all, sizeof(all), ap[0] ? "%s %s" : "%s", t, ap);
     c.text(14, 5, all, F_BODYB, C_WHITE);
   }
+  drawMicBtn(c, s, C_BLACK);
   if (updateAvailable(s)) {
     c.fillRoundRect(SCR_W - 12 - PILL_W, 5, PILL_W, PILL_H, PILL_H / 2.0f, C_APPLE_BLUE);
     c.textCentered(SCR_W - 12 - PILL_W / 2, 8, "Update", F_SMALL, C_WHITE);

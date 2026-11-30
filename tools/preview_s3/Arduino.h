@@ -4,3 +4,4 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+static inline uint32_t millis() { return 0; }

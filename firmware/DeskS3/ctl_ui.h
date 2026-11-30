@@ -23,12 +23,13 @@ static const char *CTL_ICON_NAMES[IC_COUNT] = {"star", "app", "folder", "globe",
 
 struct CtlTile {
   char id[12];
-  char k;                 // 'a' runs on the PC, 'l' lights, 'm' timer
+  char k;                 // 'a' runs on the PC, 'l' lights, 'm' timer, 'p' printer, 'r' Roku, 's' PC stats
   char lb[28], sb[28], bd[8];
   uint8_t ic;
   uint16_t c;
   bool w, on, bz, cf;     // wide, lit, busy, ask before running
   int min;                // timer minutes
+  char ip[32];            // printer address
   // timer state (kept on the screen)
   bool tRun;
   uint32_t tEnd;
@@ -49,6 +50,59 @@ struct Bulb {
 static const uint32_t SWATCH_RGB[8] = {0xFFC98A, 0xF4F4FF, 0xFF3B30, 0xFF8A1F, 0xFFD60A, 0x30D158, 0x2F7BFF, 0xBF5AF2};
 static const int SWATCH_K[8] = {2700, 6000, 0, 0, 0, 0, 0, 0};
 
+// ---- 3D printers (Klipper / Moonraker), polled by the screen itself ----
+#define PRN_MAX 6
+#define THUMB_S 120
+enum PrnState { PS_OFFLINE, PS_STANDBY, PS_PRINTING, PS_PAUSED, PS_DONE, PS_ERROR, PS_CANCELLED };
+struct PrintSt {
+  char id[12] = "";
+  char ip[32] = "";
+  int st = PS_OFFLINE;
+  bool seen = false;            // answered at least once
+  float prog = 0;               // 0..1
+  int dur = 0, eta = -1;        // seconds printing, seconds left (-1 unknown)
+  int est = 0;                  // slicer's estimate for the whole file (0 unknown)
+  char file[64] = "";
+  char estFile[64] = "";        // file the estimate / picture belongs to
+  float t[4] = {0, 0, 0, 0}, tt[4] = {0, 0, 0, 0};
+  int nt = 0, active = 0;
+  float bed = 0, bedT = 0;
+  int layer = 0, layers = 0;
+  uint32_t nextAt = 0;
+  uint16_t *thumb = nullptr;    // THUMB_S x THUMB_S, PSRAM
+  bool thumbOk = false;
+  bool thumbTried = false;
+  char msg[40] = "";
+};
+PrintSt prn[PRN_MAX];
+int nprn = 0;
+
+// ---- PC stats ----
+struct PcStats {
+  bool ok = false, admin = false;
+  int cpu = -1, gpu = -1, ramPct = -1, gtemp = -1;          // also arrive with every /api/now
+  float clk = 0, ram = 0, ramT = 0, vram = 0, vramT = 0;
+  int gw = -1, gclk = -1, fan = -1, up = -1, dn = -1, disk = -1, ctemp = -1;
+  char gname[24] = "";
+};
+PcStats pcs;
+
+// ---- Roku players (through the PC) ----
+#define RK_MAX 6
+#define RK_APPS 10
+struct RokuDev {
+  char ip[16];
+  char n[26];
+  bool tv, on;
+  char app[22];
+  int na;
+  char appId[RK_APPS][12];
+  char appN[RK_APPS][20];
+};
+RokuDev rk[RK_MAX];
+int nrk = 0, rkSel = 0;
+bool rkLoaded = false;
+
 struct CtlState {
   int n = 0;
   CtlTile t[CTL_MAX];
@@ -60,7 +114,11 @@ struct CtlState {
   int pressed = -1;
   float pressK = 1, pressV = 0;
   int pressDrawn = -1;
-  int panel = 0;          // 0 tiles, 1 lights (all), 2 each bulb
+  int panel = 0;          // 0 tiles, 1 lights (all), 2 each bulb, 3 Roku, 4 printer, 5 PC stats
+  int pslot = 0;          // printer shown in panel 4
+  bool cancelAsk = false; // "Cancel this print?"
+  int rkPressed = -1;     // Roku button being pressed (for feedback)
+  volatile bool netDirty = false;   // new printer / stats / Roku numbers arrived
   int drag = 0;           // panel slider being dragged: 1 all bulbs, 2.. one bulb
   bool swiped = false;
   int confirm = -1;       // tile waiting for "Run it?"
@@ -87,6 +145,7 @@ static int ctlIconIdx(const char *name) {
   return IC_STAR;
 }
 
+static inline int imax(int a, int b) { return a > b ? a : b; }
 static uint16_t rgb888to565(uint32_t v) { return rgb((v >> 16) & 255, (v >> 8) & 255, v & 255); }
 
 // work out page and cell for every tile (wide tiles never split across a row)
@@ -263,12 +322,34 @@ static void drawCtlIcon(Canvas &c, float x, float y, int ic, uint16_t col, uint1
   }
 }
 
+static int prnSlotOf(const char *id) {
+  for (int i = 0; i < nprn; i++) if (strcmp(prn[i].id, id) == 0) return i;
+  return -1;
+}
+static const char *prnStateText(const PrintSt &p) {
+  switch (p.st) {
+    case PS_STANDBY: return "Ready";
+    case PS_PRINTING: return "Printing";
+    case PS_PAUSED: return "Paused";
+    case PS_DONE: return "Done";
+    case PS_ERROR: return "Error";
+    case PS_CANCELLED: return "Cancelled";
+  }
+  return p.seen ? "Offline" : "Connecting...";
+}
+static void fmtDur(int sec, char *out, int n) {
+  if (sec < 0) { snprintf(out, n, "--"); return; }
+  int h = sec / 3600, m = (sec % 3600) / 60;
+  if (h > 0) snprintf(out, n, "%dh %02dm", h, m);
+  else snprintf(out, n, "%d min", m < 1 ? 1 : m);
+}
+
 // ---------------- a tile ----------------
 static void drawCtlTile(Canvas &c, const UiState &s, int i, int x, int y, int w, int h, float k, uint32_t now) {
   const CtlTile &t = ctl.t[i];
   bool on = t.on;
   uint16_t col = t.c;
-  char sub[32], badge[10];
+  char sub[56], badge[10];
   strncpy(sub, t.sb, sizeof(sub)); sub[sizeof(sub) - 1] = 0;
   strncpy(badge, t.bd, sizeof(badge)); badge[sizeof(badge) - 1] = 0;
   if (t.k == 'l') {
@@ -288,6 +369,22 @@ static void drawCtlTile(Canvas &c, const UiState &s, int i, int x, int y, int w,
       int sec = (left + 999) / 1000;
       snprintf(sub, sizeof(sub), "%s%d:%02d", t.tRun ? "" : "Paused  ", sec / 60, sec % 60);
     } else snprintf(sub, sizeof(sub), "%d min", t.min);
+  } else if (t.k == 'p') {
+    int ps = prnSlotOf(t.id);
+    if (ps >= 0) {
+      const PrintSt &p = prn[ps];
+      on = p.st == PS_PRINTING || p.st == PS_PAUSED;
+      if (on) {
+        char d[16];
+        fmtDur(p.eta, d, sizeof(d));
+        snprintf(sub, sizeof(sub), "%d%%  %s", (int)(p.prog * 100), p.st == PS_PAUSED ? "Paused" : d);
+      } else strncpy(sub, prnStateText(p), sizeof(sub) - 1);
+    }
+  } else if (t.k == 's') {
+    if (pcs.cpu >= 0) {
+      if (t.w) snprintf(sub, sizeof(sub), "CPU %d%%  GPU %d%%  RAM %d%%", pcs.cpu, pcs.gpu < 0 ? 0 : pcs.gpu, pcs.ramPct);
+      else snprintf(sub, sizeof(sub), "C %d%%  G %d%%", pcs.cpu, pcs.gpu < 0 ? 0 : pcs.gpu);
+    } else strcpy(sub, "Waiting for PC");
   }
   // pressed: shrinks a little around its middle
   int dw = (int)lroundf(w * (1 - k) / 2), dh = (int)lroundf(h * (1 - k) / 2);
@@ -304,6 +401,14 @@ static void drawCtlTile(Canvas &c, const UiState &s, int i, int x, int y, int w,
     c.fillCircle(dx, dy, 9.5f, rgb888to565(ctl.sync ? SWATCH_RGB[ctl.gSw] : ctl.b[0].rgb));
   } else if (badge[0]) {
     c.textRight(x + w - 12, y + 14, badge, F_SUB, on ? C_WHITE : C_APPLE_GREY2);
+  }
+  if (t.k == 'p') {                                   // print progress along the bottom
+    int ps = prnSlotOf(t.id);
+    if (ps >= 0 && (prn[ps].st == PS_PRINTING || prn[ps].st == PS_PAUSED)) {
+      int bx = x + 50, bw = w - 62;                   // next to the icon
+      c.fillRoundRect(bx, y + 22, bw, 4, 2, mix565(bg, C_WHITE, 50));
+      c.fillRoundRect(bx, y + 22, imax(4, (int)(bw * prn[ps].prog)), 4, 2, C_WHITE);
+    }
   }
   c.textFit(x + 11, y + h - 39, t.lb, F_LABEL, C_WHITE, w - 17);
   if (sub[0]) c.textFit(x + 11, y + h - 21, sub, F_SUB, on ? mix565(bg, C_WHITE, 200) : C_APPLE_GREY2, w - 17);
@@ -439,10 +544,216 @@ static void renderEachBulb(Canvas &c, const UiState &s) {
   }
 }
 
+// ---------------- Roku remote ----------------
+#define RK_DX 110          // D-pad centre
+#define RK_DY 180
+#define RK_DR 78
+// buttons: x, y, key, label
+struct RkBtn { int x, y; const char *key; const char *label; };
+static const RkBtn RK_BTNS[] = {
+  {250, 108, "Back", "Back"}, {250, 168, "Home", "Home"}, {250, 228, "Play", "Play"},
+  {330, 108, "VolumeUp", "Vol +"}, {330, 168, "VolumeMute", "Mute"}, {330, 228, "VolumeDown", "Vol -"},
+  {410, 108, "Power", "Power"}, {410, 168, "Rev", "<<"}, {410, 228, "Fwd", ">>"},
+};
+#define RK_NBTN 9
+#define RK_BR 25
+#define RK_APPS_Y 272
+
+static void renderRoku(Canvas &c, const UiState &s) {
+  c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK);
+  drawCloseButton(c);
+  if (!rkLoaded || nrk == 0) {
+    c.text(20, 22, "Roku", F_TITLE, C_WHITE);
+    c.textCentered(SCR_W / 2, 130, rkLoaded ? "No Rokus found yet" : "Asking the PC...", F_BODY, C_WHITE);
+    if (rkLoaded) {
+      c.textCentered(SCR_W / 2, 166, "On the Roku: Settings > System > Advanced system", F_SMALL, C_APPLE_GREY2);
+      c.textCentered(SCR_W / 2, 188, "settings > Control by mobile apps > Default", F_SMALL, C_APPLE_GREY2);
+    }
+    return;
+  }
+  // which Roku: pills along the top
+  int x = 16;
+  for (int i = 0; i < nrk && i < 4; i++) {
+    int w = c.textWidth(rk[i].n, F_SMALL) + 28;
+    if (w > 150) w = 150;
+    bool sel = i == rkSel;
+    c.fillRoundRect(x, 20, w, 36, 18, sel ? C_WHITE : rgb(44, 44, 46));
+    c.textFit(x + 14, 28, rk[i].n, F_SMALL, sel ? rgb(16, 16, 18) : C_WHITE, w - 24);
+    if (!rk[i].on) c.fillCircle(x + w - 8, 28, 3, C_APPLE_GREY2);
+    x += w + 8;
+  }
+  const RokuDev &d = rk[rkSel];
+  char st[48];
+  snprintf(st, sizeof(st), "%s%s", d.on ? (d.app[0] ? "Watching " : "Home screen") : "Off / standby", d.on ? d.app : "");
+  c.text(18, 64, st, F_SUB, C_APPLE_GREY2);
+  // D-pad
+  c.fillCircle(RK_DX, RK_DY, RK_DR, C_APPLE_CARD);
+  uint16_t ar = rgb(200, 200, 205);
+  c.fillTri(RK_DX - 9, RK_DY - 52, RK_DX + 9, RK_DY - 52, RK_DX, RK_DY - 63, ar);
+  c.fillTri(RK_DX - 9, RK_DY + 52, RK_DX + 9, RK_DY + 52, RK_DX, RK_DY + 63, ar);
+  c.fillTri(RK_DX - 52, RK_DY - 9, RK_DX - 52, RK_DY + 9, RK_DX - 63, RK_DY, ar);
+  c.fillTri(RK_DX + 52, RK_DY - 9, RK_DX + 52, RK_DY + 9, RK_DX + 63, RK_DY, ar);
+  bool okP = ctl.rkPressed == 100;
+  c.fillCircle(RK_DX, RK_DY, 30, okP ? rgb(110, 80, 200) : rgb(132, 96, 240));
+  c.textCentered(RK_DX, RK_DY - F_BODYB.lineH / 2, "OK", F_BODYB, C_WHITE);
+  for (int i = 0; i < RK_NBTN; i++) {
+    const RkBtn &b = RK_BTNS[i];
+    bool pr = ctl.rkPressed == i;
+    uint16_t bc = i == 6 ? (pr ? rgb(160, 40, 40) : rgb(120, 34, 34)) : (pr ? rgb(70, 70, 74) : rgb(44, 44, 46));
+    c.fillCircle(b.x, b.y, RK_BR, bc);
+    c.textCentered(b.x, b.y - F_SUB.lineH / 2, b.label, F_SUB, C_WHITE);
+  }
+  // app shortcuts
+  int ax = 16;
+  for (int i = 0; i < d.na; i++) {
+    int w = c.textWidth(d.appN[i], F_SUB) + 22;
+    if (ax + w > SCR_W - 12) break;
+    bool cur = strcmp(d.appN[i], d.app) == 0;
+    c.fillRoundRect(ax, RK_APPS_Y, w, 34, 17, cur ? rgb(132, 96, 240) : rgb(44, 44, 46));
+    c.text(ax + 11, RK_APPS_Y + 17 - F_SUB.lineH / 2, d.appN[i], F_SUB, C_WHITE);
+    ax += w + 6;
+  }
+}
+
+// ---------------- printer panel ----------------
+#define PP_BTN_Y 248
+static void renderPrinter(Canvas &c, const UiState &s) {
+  c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK);
+  drawCloseButton(c);
+  if (ctl.pslot < 0 || ctl.pslot >= nprn) return;
+  const PrintSt &p = prn[ctl.pslot];
+  const char *name = "Printer";
+  for (int i = 0; i < ctl.n; i++) if (strcmp(ctl.t[i].id, p.id) == 0) name = ctl.t[i].lb;
+  c.textFit(20, 20, name, F_TITLE, C_WHITE, 250);
+  const char *stx = prnStateText(p);
+  int cw = c.textWidth(stx, F_SUB) + 20;
+  uint16_t sc = p.st == PS_PRINTING ? C_APPLE_GREEN : p.st == PS_PAUSED ? C_APPLE_YELLOW :
+                p.st == PS_ERROR ? rgb(255, 90, 80) : rgb(60, 60, 64);
+  c.fillRoundRect(20 + c.textWidth(name, F_TITLE) + 12, 26, cw, 24, 12, sc);
+  c.text(20 + c.textWidth(name, F_TITLE) + 22, 30, stx, F_SUB, p.st == PS_PRINTING || p.st == PS_PAUSED ? rgb(16, 16, 18) : C_WHITE);
+  if (p.st == PS_OFFLINE) {
+    c.textCentered(SCR_W / 2, 130, p.seen ? "The printer isn't answering" : "Connecting...", F_BODY, C_WHITE);
+    char a[48];
+    snprintf(a, sizeof(a), "Address: %s", p.ip);
+    c.textCentered(SCR_W / 2, 166, a, F_SMALL, C_APPLE_GREY2);
+    return;
+  }
+  // picture
+  if (p.thumb && p.thumbOk) c.blit(20, 70, p.thumb, THUMB_S, THUMB_S);
+  else {
+    c.fillRoundRect(20, 70, THUMB_S, THUMB_S, 14, C_APPLE_CARD);
+    drawCtlIcon(c, 20 + THUMB_S / 2, 70 + THUMB_S / 2, IC_CUBE, rgb(90, 90, 96), C_APPLE_CARD);
+  }
+  int X = 160, W = 300;
+  c.textFit(X, 66, p.file[0] ? p.file : "No file", F_BODYB, C_WHITE, W);
+  bool active = p.st == PS_PRINTING || p.st == PS_PAUSED;
+  c.fillRoundRect(X, 100, W, 10, 5, rgb(58, 58, 60));
+  if (active || p.st == PS_DONE) c.fillRoundRect(X, 100, imax(10, (int)(W * (p.st == PS_DONE ? 1 : p.prog))), 10, 5, sc == rgb(60, 60, 64) ? C_APPLE_BLUE : sc);
+  char ln[64], d1[16], d2[16];
+  fmtDur(p.eta, d1, sizeof(d1));
+  fmtDur(p.dur, d2, sizeof(d2));
+  if (active) snprintf(ln, sizeof(ln), "%d%%   %s left   (%s in)", (int)(p.prog * 100), d1, d2);
+  else snprintf(ln, sizeof(ln), "%s", p.st == PS_DONE ? "Finished" : "Not printing");
+  c.text(X, 118, ln, F_SMALL, C_APPLE_GREY2);
+  if (p.layers > 0) {
+    snprintf(ln, sizeof(ln), "Layer %d of %d", p.layer, p.layers);
+    c.text(X, 140, ln, F_SMALL, C_APPLE_GREY2);
+  }
+  // temperatures
+  int ty = 170;
+  for (int i = 0; i < p.nt; i++) {
+    int tx = X + (p.nt > 1 ? i * 76 : 0);
+    char tl[20];
+    if (p.nt > 1) snprintf(tl, sizeof(tl), "T%d %d", i, (int)lroundf(p.t[i]));
+    else snprintf(tl, sizeof(tl), "Nozzle %d", (int)lroundf(p.t[i]));
+    bool act = p.nt > 1 && i == p.active;
+    if (act) c.fillRoundRect(tx - 6, ty - 3, 72, 26, 8, rgb(44, 44, 46));
+    int w = textDeg(c, tx, ty, tl, F_SUB, act || p.tt[i] > 0 ? C_WHITE : C_APPLE_GREY2);
+    (void)w;
+  }
+  char bl[24];
+  snprintf(bl, sizeof(bl), "Bed %d", (int)lroundf(p.bed));
+  textDeg(c, X, ty + 30, bl, F_SUB, p.bedT > 0 ? C_WHITE : C_APPLE_GREY2);
+  if (p.bedT > 0) {
+    snprintf(bl, sizeof(bl), "/ %d", (int)lroundf(p.bedT));
+    textDeg(c, X + 82, ty + 30, bl, F_SUB, C_APPLE_GREY2);
+  }
+  // buttons
+  if (active) {
+    c.fillRoundRect(X, PP_BTN_Y, 140, 48, 24, rgb(44, 44, 46));
+    c.textCentered(X + 70, PP_BTN_Y + 24 - F_BODYB.lineH / 2, p.st == PS_PAUSED ? "Resume" : "Pause", F_BODYB, C_WHITE);
+    c.fillRoundRect(X + 160, PP_BTN_Y, 140, 48, 24, rgb(120, 34, 34));
+    c.textCentered(X + 230, PP_BTN_Y + 24 - F_BODYB.lineH / 2, "Cancel", F_BODYB, C_WHITE);
+  }
+  if (p.msg[0]) c.text(20, 300, p.msg, F_SUB, rgb(255, 120, 110));
+  if (ctl.cancelAsk) {
+    c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK, 190);
+    c.fillRoundRect(70, 80, 340, 160, 22, rgb(36, 36, 38));
+    c.text(92, 102, "Cancel this print?", F_TITLE, C_WHITE);
+    c.text(92, 140, "It can't be resumed afterwards.", F_SMALL, C_APPLE_GREY2);
+    c.fillRoundRect(92, 178, 140, 44, 22, rgb(58, 58, 60));
+    c.textCentered(162, 188, "Keep going", F_BODYB, C_WHITE);
+    c.fillRoundRect(248, 178, 140, 44, 22, rgb(200, 50, 45));
+    c.textCentered(318, 188, "Cancel it", F_BODYB, C_WHITE);
+  }
+}
+
+// ---------------- PC stats panel ----------------
+static void gauge(Canvas &c, int cx, int cy, int pct, const char *label, const char *sub, uint16_t col) {
+  const float R = 40, T = 8;
+  c.ring(cx, cy, R, T, rgb(44, 44, 46));
+  if (pct > 0) {
+    float a0 = -(float)M_PI / 2, a1 = a0 + 2 * (float)M_PI * (pct > 100 ? 100 : pct) / 100.0f;
+    arcLine(c, cx, cy, R - T / 2 + 0.5f, a0, a1, T, col);
+  }
+  char v[16];
+  if (pct >= 0) snprintf(v, sizeof(v), "%d%%", pct); else strcpy(v, "--");
+  c.textCentered(cx, cy - F_BODYB.lineH / 2, v, F_BODYB, C_WHITE);
+  c.textCentered(cx, cy + R + 8, label, F_SUB, C_WHITE);
+  if (sub && sub[0]) c.textCentered(cx, cy + R + 26, sub, F_SUB, C_APPLE_GREY2);
+}
+
+static void renderPcStats(Canvas &c, const UiState &s) {
+  c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK);
+  drawCloseButton(c);
+  c.text(20, 20, "PC", F_TITLE, C_WHITE);
+  if (pcs.gname[0]) c.text(20 + c.textWidth("PC", F_TITLE) + 12, 30, pcs.gname, F_SMALL, C_APPLE_GREY2);
+  if (!pcs.ok) { c.textCentered(SCR_W / 2, 150, "Asking the PC...", F_BODY, C_APPLE_GREY2); return; }
+  char a[32], b[32], g[32], v[32];
+  snprintf(a, sizeof(a), "%.1f GHz", pcs.clk);
+  if (pcs.gtemp >= 0) snprintf(b, sizeof(b), "%dC  %dW", pcs.gtemp, pcs.gw < 0 ? 0 : pcs.gw); else strcpy(b, "");
+  snprintf(g, sizeof(g), "%.1f / %.0f GB", pcs.ram, pcs.ramT);
+  if (pcs.vramT > 0) snprintf(v, sizeof(v), "%.1f / %.0f GB", pcs.vram, pcs.vramT); else strcpy(v, "");
+  if (pcs.ctemp >= 0) snprintf(a, sizeof(a), "%.1f GHz  %dC", pcs.clk, pcs.ctemp);
+  gauge(c, 68, 124, pcs.cpu, "CPU", a, rgb(90, 162, 255));
+  gauge(c, 182, 124, pcs.gpu, "GPU", b, rgb(118, 185, 0));
+  gauge(c, 296, 124, pcs.ramT > 0 ? (int)(100 * pcs.ram / pcs.ramT) : -1, "Memory", g, rgb(255, 159, 10));
+  gauge(c, 410, 124, pcs.vramT > 0 ? (int)(100 * pcs.vram / pcs.vramT) : -1, "GPU memory", v, rgb(191, 90, 242));
+  c.fillRoundRect(16, 228, SCR_W - 32, 80, 16, C_APPLE_CARD);
+  char l1[64], l2[64];
+  auto rate = [](int kb, char *o, int n) {
+    if (kb < 0) snprintf(o, n, "--");
+    else if (kb >= 1024) snprintf(o, n, "%.1f MB/s", kb / 1024.0f);
+    else snprintf(o, n, "%d KB/s", kb);
+  };
+  char up[16], dn[16];
+  rate(pcs.up, up, sizeof(up));
+  rate(pcs.dn, dn, sizeof(dn));
+  snprintf(l1, sizeof(l1), "Network   down %s   up %s", dn, up);
+  if (pcs.gclk > 0) snprintf(l2, sizeof(l2), "GPU %d MHz   fan %d%%   Disk %d%% full", pcs.gclk, pcs.fan < 0 ? 0 : pcs.fan, pcs.disk);
+  else snprintf(l2, sizeof(l2), "Disk %d%% full", pcs.disk);
+  c.text(32, 240, l1, F_SMALL, C_WHITE);
+  c.text(32, 266, l2, F_SMALL, C_WHITE);
+  if (!pcs.admin) c.text(32, 288, "Tip: restart the PC app as administrator for the CPU temperature", F_SUB, C_APPLE_GREY2);
+}
+
 // ---------------- the page ----------------
 static void renderControl(Canvas &c, const UiState &s) {
   if (ctl.panel == 1) { renderLightsPanel(c, s); drawToast(c, s); return; }
   if (ctl.panel == 2) { renderEachBulb(c, s); drawToast(c, s); return; }
+  if (ctl.panel == 3) { renderRoku(c, s); drawToast(c, s); return; }
+  if (ctl.panel == 4) { renderPrinter(c, s); drawToast(c, s); return; }
+  if (ctl.panel == 5) { renderPcStats(c, s); drawToast(c, s); return; }
   uint32_t now = millis();
   c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK);
   if (!ctl.loaded || ctl.n == 0) {

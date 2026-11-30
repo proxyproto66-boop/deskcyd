@@ -33,6 +33,8 @@ import tempfile
 import threading
 import time
 import unicodedata
+
+import control
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1446,6 +1448,10 @@ class Handler(BaseHTTPRequestHandler):
             st["fwl"] = fi["latest"]
             st["fwr"] = fi["have"] >= fi["latest"] > 0
             st["epoch"] = int(now)
+            try:
+                st["tv"] = control.version()          # Control center tiles changed?
+            except Exception as e:
+                print("tiles error:", e)
             st["tz"] = tzoff
             # old firmware compatibility
             st["pos"] = st["pos_ms"] // 1000
@@ -1477,6 +1483,21 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, body, "application/octet-stream")
             else:
                 self._send(404, b"no art", "text/plain")
+        elif p == "/api/tiles":
+            self._json({"v": control.version(), "tiles": control.payload()})
+        elif p == "/api/tile":
+            if not control.token_ok(q.get("tok", [""])[0]):
+                self._json({"ok": False, "pair": True, "toast": "Pair with your PC first"}, 401)
+            else:
+                ok, msg = control.run_tile(q.get("id", [""])[0])
+                self._json({"ok": ok, "toast": ascii_fold(msg)[:44]})
+        elif p == "/api/pair":
+            req = q.get("req", [""])[0]
+            if req:
+                self._json(control.pair_status(req))
+            else:
+                rid, code = control.pair_start(self.client_address[0])
+                self._json({"req": rid, "code": code})
         elif p == "/api/cmd":
             ok = run_async(do_command(q.get("c", [""])[0]))
             self._send(200 if ok else 400, b"ok" if ok else b"fail", "text/plain")
@@ -1639,16 +1660,19 @@ def message_box(text):
 
 
 def ask_text(title, prompt):
-    """Small input box (tkinter ships with Python)."""
-    import tkinter as tk
+    """Small input box, shown by the one thread that owns DeskCYD's windows."""
     from tkinter import simpledialog
-    root = tk.Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
-    try:
-        return simpledialog.askstring(title, prompt, parent=root)
-    finally:
-        root.destroy()
+    done = threading.Event()
+    out = {}
+
+    def ask():
+        try:
+            out["v"] = simpledialog.askstring(title, prompt, parent=control.ui.root)
+        finally:
+            done.set()
+    control.ui.call(ask)
+    done.wait()
+    return out.get("v")
 
 
 def status_text(item=None):
@@ -1741,6 +1765,8 @@ def main():
     elif autostart_enabled():
         set_autostart(True)   # keep the path current after updates / moves
 
+    control.setup(sys.modules[__name__])      # Control center tiles (before the server answers)
+    control.ui.start()
     threading.Thread(target=media_thread, daemon=True).start()
     threading.Thread(target=media_watchdog, daemon=True).start()
     threading.Thread(target=beacon_thread, daemon=True).start()
@@ -1756,6 +1782,7 @@ def main():
     menu = pystray.Menu(
         pystray.MenuItem(status_text, None, enabled=False),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Control center...", lambda icon, item: control.open_setup()),
         pystray.MenuItem(spotify_label, spotify_menu),
         pystray.MenuItem(app_update_label, app_update_click),
         pystray.MenuItem("Start with Windows", toggle_autostart, checked=lambda item: autostart_enabled()),

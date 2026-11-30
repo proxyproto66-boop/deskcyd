@@ -90,6 +90,9 @@ jobs:
         run: |
           curl -sSL -o pc/Figtree.ttf "$FIGTREE_URL"
           curl -fsSL --retry 3 -o pc/VT323.ttf "https://raw.githubusercontent.com/google/fonts/main/ofl/vt323/VT323-Regular.ttf"
+          # speech-to-text engine for voice commands (whisper.cpp, runs offline on the PC)
+          curl -fsSL --retry 3 -o whisper.zip "https://github.com/ggml-org/whisper.cpp/releases/download/v1.8.2/whisper-bin-x64.zip"
+          python -c "import zipfile,os,shutil; zipfile.ZipFile('whisper.zip').extractall('wtmp'); p=[r for r,d,f in os.walk('wtmp') if 'whisper-cli.exe' in f][0]; shutil.copytree(p,'pc/whisper'); print(os.listdir('pc/whisper'))"
           curl -fsSL --retry 3 -o cities15000.zip "$GEONAMES/cities15000.zip"
           curl -fsSL --retry 3 -o admin1CodesASCII.txt "$GEONAMES/admin1CodesASCII.txt"
           curl -fsSL --retry 3 -o countryInfo.txt "$GEONAMES/countryInfo.txt"
@@ -98,7 +101,7 @@ jobs:
           sed -i "s/^APP_VERSION = 0 /APP_VERSION = ${GITHUB_RUN_NUMBER} /" pc/deskcyd.py
           grep -n "^APP_VERSION" pc/deskcyd.py
       - name: Build DeskCYD.exe
-        run: pyinstaller --onefile --noconsole --name DeskCYD --hidden-import pystray._win32 --add-data "pc/Figtree.ttf;." --add-data "pc/cities.json.gz;." --add-data "pc/VT323.ttf;." --collect-all pyaudiowpatch --collect-submodules comtypes --collect-submodules pycaw --collect-all kasa --hidden-import pynvml --hidden-import psutil pc/deskcyd.py
+        run: pyinstaller --onefile --noconsole --name DeskCYD --hidden-import pystray._win32 --add-data "pc/Figtree.ttf;." --add-data "pc/cities.json.gz;." --add-data "pc/VT323.ttf;." --collect-all pyaudiowpatch --collect-submodules comtypes --collect-submodules pycaw --collect-all kasa --hidden-import pynvml --hidden-import psutil --add-data "pc/whisper;whisper" pc/deskcyd.py
       - uses: actions/upload-artifact@v4
         with:
           name: pc-app

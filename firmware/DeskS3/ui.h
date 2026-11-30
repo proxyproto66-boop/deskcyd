@@ -193,6 +193,11 @@ struct UiState {
   uint32_t lightRGB = 0xFFFFFF;  // the cover's strongest colour (for the RGB light)
   uint32_t lightRGB2 = 0xFFD9A8; // a second strong colour from the cover (lights flash toward it)
   bool dbOn = true;              // decibel meter on Now Playing
+  // voice commands
+  int voice = 0;                 // 0 off, 1 listening, 2 thinking, 3 showing the result
+  float micLevel = 0;
+  char heard[64] = "";
+  char voiceMsg[48] = "";
   float db = -60;                // music loudness, dB (0 = loudest possible)
   int lightMode = 0;             // RGB light: 0 album colour, 1 same as the ring
   int fps = 0;                   // last measured frame rate (Settings > About)
@@ -686,6 +691,52 @@ static void drawLyrics(Canvas &c, const UiState &s, float opacity, uint32_t flat
   }
 }
 
+// ---------------- voice ----------------
+#define MIC_CX 352
+#define MIC_CY 17
+static void drawMicGlyph(Canvas &c, float x, float y, uint16_t col) {
+  c.fillRoundRect((int)x - 4, (int)y - 9, 8, 13, 4, col);
+  c.line(x - 7, y - 1, x - 7, y + 1, 1.8f, col);
+  c.line(x + 7, y - 1, x + 7, y + 1, 1.8f, col);
+  for (int i = 0; i <= 6; i++) {           // the cup under the mic
+    float a0 = (float)M_PI * i / 6, a1 = (float)M_PI * (i + 1) / 6;
+    c.line(x + cosf(a0) * 7, y + 1 + sinf(a0) * 6, x + cosf(a1) * 7, y + 1 + sinf(a1) * 6, 1.8f, col);
+  }
+  c.line(x, y + 7, x, y + 10, 1.8f, col);
+}
+static void drawMicBtn(Canvas &c, const UiState &s, uint16_t bg) {
+  bool on = s.voice == 1;
+  c.fillCircle(MIC_CX, MIC_CY, 14, on ? rgb(255, 69, 58) : mix565(bg, C_WHITE, 38));
+  drawMicGlyph(c, MIC_CX, MIC_CY, C_WHITE);
+}
+// the card at the bottom while listening / thinking / showing what was heard
+static void drawVoice(Canvas &c, const UiState &s, uint32_t now) {
+  if (!s.voice) return;
+  int x = 60, y = 222, w = SCR_W - 120, h = 84;
+  c.fillRoundRect(x, y, w, h, 22, rgb(32, 32, 34));
+  if (s.voice == 1) {
+    float p = 0.5f + 0.5f * sinf(now / 180.0f);
+    c.fillCircle(x + 34, y + 30, 9 + 3 * p, rgb(255, 69, 58));
+    c.text(x + 56, y + 18, "Listening...", F_BODYB, C_WHITE);
+    int bw = w - 80;
+    c.fillRoundRect(x + 40, y + 58, bw, 6, 3, rgb(60, 60, 64));
+    int lw = (int)(bw * (s.micLevel > 1 ? 1 : s.micLevel));
+    if (lw > 6) c.fillRoundRect(x + 40, y + 58, lw, 6, 3, C_WHITE);
+  } else if (s.voice == 2) {
+    c.text(x + 30, y + 18, "Thinking", F_BODYB, C_WHITE);
+    int dots = (now / 300) % 4;
+    for (int i = 0; i < dots; i++) c.fillCircle(x + 30 + c.textWidth("Thinking", F_BODYB) + 8 + i * 10, y + 34, 2.5f, C_WHITE);
+    if (s.heard[0]) c.textFit(x + 30, y + 50, s.heard, F_SUB, C_APPLE_GREY2, w - 60);
+  } else {
+    if (s.heard[0]) {
+      char q[72];
+      snprintf(q, sizeof(q), "\"%s\"", s.heard);
+      c.textFit(x + 24, y + 14, q, F_SMALL, C_APPLE_GREY2, w - 48);
+    }
+    c.textFit(x + 24, y + (s.heard[0] ? 44 : 30), s.voiceMsg, F_BODYB, C_WHITE, w - 48);
+  }
+}
+
 // Decibel meter (top left): how loud the music is, 0 dB = the loudest the PC can send.
 #define DB_X 16
 #define DB_W 58
@@ -709,6 +760,7 @@ static void renderNowPlaying(Canvas &c, const UiState &s) {
   c.fillRect(c.ox, c.oy, c.w, c.h, bg);
   drawTopStrip(c, s, bg, false);
   if (s.active) drawDbMeter(c, s, bg);
+  drawMicBtn(c, s, bg);
 
   if (!s.active) {
     c.textCentered(SCR_W / 2, 124, "Nothing playing", F_TITLE, C_WHITE);
@@ -1495,5 +1547,6 @@ static void renderScreen(Canvas &c, const UiState &s) {
   if (s.locOpen) { renderLocPicker(c, s); return; }
   if (s.plOpen) { renderPlaylists(c, s); return; }
   renderPage(c, s, s.page);
+  if (s.voice) drawVoice(c, s, millis());
   if (s.term && s.termPower < 1) drawPowerOn(c, s.termPower);
 }

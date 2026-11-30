@@ -160,6 +160,11 @@ int main() {
     ctl.panel = 5;
     renderScreen(c, s); save(c, "control-pcstats.ppm");
     ctl.panel = 0;
+    s.voice = 1; s.micLevel = 0.6f;
+    renderScreen(c, s); save(c, "voice-listening.ppm");
+    s.voice = 3; strcpy(s.heard, "Turn the lights blue."); strcpy(s.voiceMsg, "Lights blue");
+    renderScreen(c, s); save(c, "voice-result.ppm");
+    s.voice = 0;
   }
   // icon sheet: every icon on one page
   ctl.n = IC_COUNT > 12 ? 12 : IC_COUNT;

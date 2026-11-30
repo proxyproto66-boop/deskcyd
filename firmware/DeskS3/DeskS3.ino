@@ -115,6 +115,9 @@ void ctlNetRoku(const char *arg, bool app);
 void ctlNetHold(const char *id);
 void ctlNetPrinterCmd(int slot, const char *act);
 void ctlNetPrinters();
+void netVoice();
+int voiceLen = 0;                // samples to send
+uint32_t voiceUntil = 0;         // when the voice result card goes away
 
 // ---------- smooth scrolling lists (Settings, playlists, locations) ----------
 // The finger moves the list directly; let go and it keeps gliding, slowing down. Pulled past
@@ -174,7 +177,7 @@ float pressVel[5] = {0, 0, 0, 0, 0};
 const char *profileName() { return ui.term ? "s3t" : "s3"; }
 
 enum TouchKind { T_NONE, T_TOP, T_SCRUB, T_BUTTON, T_LIST, T_ART, T_CTL, T_SET, T_LOCLIST, T_LOCINDEX, T_SLIDER,
-                 T_NPSWIPE, T_LYR, T_VOL };
+                 T_NPSWIPE, T_LYR, T_VOL, T_MIC };
 struct TouchState {
   bool down = false;
   uint32_t lastSeen = 0, t0 = 0;
@@ -900,6 +903,8 @@ void runCmd(const char *cmd) {
     fetchLocList(cmd + 4);
   } else if (strncmp(cmd, "tile:", 5) == 0) {
     ctlNetRunTile(cmd + 5);
+  } else if (strcmp(cmd, "voice") == 0) {
+    netVoice();
   } else if (strncmp(cmd, "hold:", 5) == 0) {
     ctlNetHold(cmd + 5);
   } else if (strcmp(cmd, "stats") == 0) {
@@ -1231,6 +1236,16 @@ void onTouchDown(int x, int y) {
     if (y >= PL_TOP) { tch.kind = T_LIST; tch.stopTap = fabsf(plSc.vel) > 60; scGrab(plSc); }
     return;
   }
+  // voice: hold the mic button (top bar of Now Playing and the Control center) while talking
+  if ((ui.page == 0 || (ui.page == 1 && !ctl.panel && !ctl.pairState && ctl.confirm < 0)) && ui.idleP <= 0.3f &&
+      !ui.status[0] && ui.voice != 2 && (x - MIC_CX) * (x - MIC_CX) + (y - MIC_CY) * (y - MIC_CY) < 26 * 26) {
+    tch.kind = T_MIC;
+    tch.swipeOk = false;
+    chirp();
+    if (sound::micStart()) { ui.voice = 1; ui.heard[0] = 0; drawAll(); }
+    else { tch.kind = T_NONE; showToast("Microphone isn't available"); }
+    return;
+  }
   // A sideways drag that starts in this zone changes page; a tap still goes to whatever is under the finger.
   tch.swipeOk = y < SWIPE_H;
 
@@ -1536,6 +1551,13 @@ void onTouchUp() {
     case T_CTL:
       ctlTouchUp(x, y);
       break;
+    case T_MIC: {
+      int n = sound::micStop();
+      if (n < MIC_RATE * 35 / 100) { ui.voice = 0; showToast("Hold the mic while you talk"); }
+      else { voiceLen = n; ui.voice = 2; queueCmd("voice"); }
+      drawAll();
+      break;
+    }
     case T_SLIDER:
       if (tch.sliderRow == SR_CHIRP) {
         prefs.putInt("chirp", ui.chirpVol);
@@ -1966,6 +1988,16 @@ void animate() {
     drawAll();
   }
   if (ui.toastOn && now > toastUntil) { ui.toastOn = false; drawAll(); }
+  // voice card: live mic level while listening, dots while thinking, then the result for a moment
+  {
+    static uint32_t lastVoiceDraw = 0;
+    if ((ui.voice == 1 || ui.voice == 2) && now - lastVoiceDraw >= 50) {
+      lastVoiceDraw = now;
+      ui.micLevel = sound::micLevel;
+      drawRegion(0, 216, SCR_W, 96);
+    }
+    if (ui.voice == 3 && (int32_t)(now - voiceUntil) >= 0) { ui.voice = 0; drawAll(); }
+  }
   govService(now);          // Govee lights (Control center)
   ctlTimers(now);
   if (ui.plOpen || ui.locOpen || ui.otaProgress >= 0) return;

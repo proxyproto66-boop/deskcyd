@@ -28,6 +28,7 @@
 #define I2S_BCK    18
 #define I2S_DOUT   15
 #define I2S_WS     21
+#define I2S_DIN    16     // microphone data from the codec
 
 #define PANEL_W 320       // the panel is portrait; we use it sideways (480 x 320)
 #define PANEL_H 480
@@ -310,12 +311,12 @@ static bool read(int &x, int &y) {
 }  // namespace touch
 
 // =====================================================================
-// Speaker: ES8311 codec + I2S, used for a short soft tap sound
+// Speaker + microphone: ES8311 codec + I2S (tap sound, voice commands)
 // =====================================================================
 namespace sound {
 
 static i2c_master_dev_handle_t codec = nullptr;
-static i2s_chan_handle_t txh = nullptr;
+static i2s_chan_handle_t txh = nullptr, rxh = nullptr;
 static TaskHandle_t task = nullptr;
 static volatile int playVol = 0;
 static bool ok = false;
@@ -365,6 +366,12 @@ static bool codecInit() {
   wr(0x1C, 0x6A);
   wr(0x37, 0x08);
   wr(0x32, 0xBF);                         // DAC volume (~75%); loudness is set per sound
+  // microphone: analog mic input with PGA gain, ADC on
+  wr(0x14, 0x1A);                         // mic input 1, PGA +30 dB
+  wr(0x15, 0x40);                         // ADC ramp
+  wr(0x16, 0x03);                         // ADC digital gain +18 dB
+  wr(0x17, 0xBF);                         // ADC volume 0 dB
+  wr(0x1B, 0x0A);                         // ADC high-pass (removes the DC offset)
   return true;
 }
 
@@ -399,7 +406,10 @@ static bool begin() {
   digitalWrite(AMP_EN, LOW);              // amplifier on
   i2s_chan_config_t cc = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
   cc.auto_clear = true;                   // silence when nothing is playing
-  if (i2s_new_channel(&cc, &txh, NULL) != ESP_OK) return false;
+  if (i2s_new_channel(&cc, &txh, &rxh) != ESP_OK) {
+    rxh = nullptr;                         // no microphone: speaker only
+    if (i2s_new_channel(&cc, &txh, NULL) != ESP_OK) return false;
+  }
   // same setup as the maker's echo example (but output only)
   i2s_std_config_t sc = {
     .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(16000),
@@ -409,12 +419,13 @@ static bool begin() {
       .bclk = (gpio_num_t)I2S_BCK,
       .ws = (gpio_num_t)I2S_WS,
       .dout = (gpio_num_t)I2S_DOUT,
-      .din = I2S_GPIO_UNUSED,
+      .din = (gpio_num_t)I2S_DIN,
       .invert_flags = {.mclk_inv = false, .bclk_inv = false, .ws_inv = false},
     },
   };
   sc.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_384;
   if (i2s_channel_init_std_mode(txh, &sc) != ESP_OK) return false;
+  if (rxh && i2s_channel_init_std_mode(rxh, &sc) != ESP_OK) rxh = nullptr;
   if (i2s_channel_enable(txh) != ESP_OK) return false;
   i2c_device_config_t dc = {};
   dc.dev_addr_length = I2C_ADDR_BIT_LEN_7;
@@ -425,6 +436,61 @@ static bool begin() {
   xTaskCreatePinnedToCore(soundTask, "snd", 4096, NULL, 2, &task, 0);
   ok = true;
   return true;
+}
+
+// ---- microphone: records while the mic button is held ----
+#define MIC_RATE 16000
+#define MIC_MAX_S 7
+static int16_t *micBuf = nullptr;          // mono, PSRAM
+static volatile int micLen = 0;            // samples recorded
+static volatile bool micOn = false;
+static volatile float micLevel = 0;        // 0..1, for the screen
+static TaskHandle_t micTask = nullptr;
+
+static void micLoop(void *) {
+  static int16_t fr[512 * 2];
+  for (;;) {
+    if (!micOn) { ulTaskNotifyTake(pdTRUE, portMAX_DELAY); continue; }
+    size_t got = 0;
+    if (i2s_channel_read(rxh, fr, sizeof(fr), &got, 100) != ESP_OK || !got) continue;
+    int n = got / 4;                        // stereo frames
+    // the codec puts the mic on one side; use whichever side is louder in this chunk
+    int64_t eL = 0, eR = 0;
+    for (int i = 0; i < n; i++) { eL += (int32_t)fr[i * 2] * fr[i * 2]; eR += (int32_t)fr[i * 2 + 1] * fr[i * 2 + 1]; }
+    int side = eR > eL ? 1 : 0;
+    float peak = 0;
+    for (int i = 0; i < n && micLen < MIC_RATE * MIC_MAX_S; i++) {
+      int16_t v = fr[i * 2 + side];
+      micBuf[micLen++] = v;
+      float a = fabsf(v) / 32768.0f;
+      if (a > peak) peak = a;
+    }
+    float lvl = sqrtf(peak);
+    micLevel = lvl > micLevel ? lvl : micLevel * 0.85f;
+    if (micLen >= MIC_RATE * MIC_MAX_S) micOn = false;
+  }
+}
+
+static bool micStart() {
+  if (!ok || !rxh) return false;
+  if (!micBuf) micBuf = (int16_t *)heap_caps_malloc(MIC_RATE * MIC_MAX_S * 2, MALLOC_CAP_SPIRAM);
+  if (!micBuf) return false;
+  if (!micTask) xTaskCreatePinnedToCore(micLoop, "mic", 4096, NULL, 3, &micTask, 0);
+  micLen = 0;
+  micLevel = 0;
+  i2s_channel_enable(rxh);
+  micOn = true;
+  xTaskNotifyGive(micTask);
+  return true;
+}
+
+// stops recording; returns the number of samples in micBuf
+static int micStop() {
+  if (!rxh) return 0;
+  micOn = false;
+  delay(30);
+  i2s_channel_disable(rxh);
+  return micLen;
 }
 
 static void tick(int vol) {

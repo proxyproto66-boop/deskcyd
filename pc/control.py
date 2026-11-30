@@ -19,6 +19,8 @@ import subprocess
 import threading
 import time
 
+import hub
+
 ctx = None            # the main app module (set by setup())
 
 # icon names the screen knows how to draw (keep in step with the firmware)
@@ -38,8 +40,13 @@ TYPES = {
     "xm4":       ("Bluetooth headphones (connect / disconnect)", "WH-1000XM4", "phones", "#5AA2FF"),
     "lights":    ("Govee lights (handled by the screen)", "Lights", "bulb", "#FFD9A8"),
     "timer":     ("Timer (runs on the screen)", "Timer", "timer", "#4FC3C9"),
+    "plug":      ("Kasa smart plug", "Plug", "plug", "#7FD1C7"),
+    "roku":      ("Roku remote (all your Rokus)", "Roku", "play", "#9B6BFF"),
+    "printer":   ("3D printer (Klipper: SV08, U1...)", "Printer", "cube", "#F2994A"),
+    "pcstats":   ("PC stats (CPU, GPU, RAM)", "PC", "chip", "#76B900"),
 }
-STEP_TYPES = ["open", "keys", "text", "media", "playlist", "powerplan", "command", "xm4", "lights", "wait"]
+STEP_TYPES = ["open", "keys", "text", "media", "playlist", "powerplan", "command", "xm4", "lights", "plug", "roku",
+              "wait"]
 MEDIA_KEYS = {"Play / pause": 0xB3, "Next": 0xB0, "Previous": 0xB1, "Volume up": 0xAF,
               "Volume down": 0xAE, "Mute": 0xAD}
 
@@ -137,6 +144,23 @@ def _live(t):
     if typ == "powerplan":
         high = power.is_high()
         return high, False, ("Max performance" if high else "Balanced"), ""
+    if typ == "plug":
+        i = hub.kasa.info.get(t.get("host", ""))
+        if not i:
+            return False, False, (hub.kasa.error or "Looking...") if t.get("host") else "Pick a plug", ""
+        if i.get("off"):
+            return False, False, "Not responding", ""
+        if i["on"]:
+            w = i.get("w")
+            return True, False, "On" + (f"  {w:.0f} W" if w is not None else ""), ""
+        return False, False, "Off", ""
+    if typ == "roku":
+        sub2, on = hub.roku.summary()
+        return on, False, sub2, ""
+    if typ == "printer":
+        return False, False, t.get("host", ""), ""
+    if typ == "pcstats":
+        return False, False, "", ""
     if not sub:
         sub = {"playlist": "Spotify", "scene": "Scene", "keys": t.get("keys", ""), "media": t.get("media", ""),
                "text": "Types text", "command": "Command", "open": _short_target(t.get("path", ""))}.get(typ, "")
@@ -161,7 +185,7 @@ def payload():
         fold = ctx.ascii_fold
         item = {
             "id": t.get("id", ""),
-            "k": {"lights": "l", "timer": "m"}.get(typ, "a"),
+            "k": {"lights": "l", "timer": "m", "roku": "r", "printer": "p", "pcstats": "s"}.get(typ, "a"),
             "lb": fold(t.get("label") or TYPES.get(typ, ("", "Tile"))[1])[:26],
             "sb": fold(sub)[:26],
             "bd": fold(badge)[:7],
@@ -175,11 +199,18 @@ def payload():
             item["cf"] = 1                       # the screen asks "Run it?" first
         if typ == "timer":
             item["min"] = int(t.get("minutes", 25) or 25)
+        if typ == "printer":
+            item["ip"] = (t.get("host") or "").strip()[:30]
         out.append(item)
     return out
 
 
+def has_type(typ):
+    return any(t.get("type") == typ for t in tiles())
+
+
 def version():
+    hub.stats.mini = has_type("pcstats")
     return hashlib.md5(json.dumps(payload(), sort_keys=True).encode()).hexdigest()[:8]
 
 
@@ -261,6 +292,24 @@ def run_tile(tid):
         return False, "Didn't work: " + str(e)[:40]
 
 
+def run_hold(tid):
+    """Holding a tile on the screen: extra information."""
+    t = find(tid)
+    if not t:
+        return False, ""
+    if t.get("type") == "plug":
+        i = hub.kasa.info.get(t.get("host", ""))
+        if not i:
+            return False, "Plug not found"
+        parts = []
+        if i.get("w") is not None:
+            parts.append(f"{i['w']:.0f} W now")
+        if i.get("kwh") is not None:
+            parts.append(f"{i['kwh']:.2f} kWh today")
+        return True, "  ".join(parts) or ("On" if i["on"] else "Off")
+    return False, ""
+
+
 def run_action(a, top=False):
     typ = a.get("type")
     label = a.get("label") or ""
@@ -300,6 +349,25 @@ def run_action(a, top=False):
         on = a.get("on", True)
         govee.set_all(on=on, color=a.get("color"), bri=a.get("bri"))
         return True, "Lights " + ("on" if on else "off")
+    if typ == "plug":
+        host = a.get("host", "")
+        mode = a.get("mode", "toggle")
+        on = None if mode == "toggle" else mode == "on"
+        if not hub.kasa.set(host, on):
+            return False, hub.kasa.error or "Plug not found"
+        i = hub.kasa.info.get(host, {})
+        return True, (i.get("name") or label or "Plug") + (" on" if i.get("on") else " off")
+    if typ == "roku":
+        ip = hub.roku.find(a.get("device", ""))
+        if not ip:
+            return False, "No Roku found"
+        if a.get("app"):
+            hub.roku.launch(ip, a["app"])
+            return True, "Opening on " + hub.roku.devs.get(ip, {}).get("name", "Roku")
+        hub.roku.key(ip, a.get("key") or "Home")
+        return True, ""
+    if typ in ("printer", "pcstats"):
+        return True, ""
     if typ == "wait":
         time.sleep(max(0.0, min(30.0, float(a.get("sec", 1) or 1))))
         return True, ""
@@ -1024,6 +1092,108 @@ class _Fields:
     def _timer(self):
         self._entry("minutes", "Minutes", "25", width=6)
 
+    def _plug(self):
+        f = self._row("Plug")
+        v = self.tk.StringVar()
+        cb = self.ttk.Combobox(f, textvariable=v, width=34, state="readonly")
+        cb.pack(side="left")
+        names = {}
+
+        def fill():
+            names.clear()
+            for n, h in hub.kasa.plugs():
+                names[f"{n}  ({h})"] = h
+            cb.config(values=list(names))
+            for k, h in names.items():
+                if h == self.data.get("host"):
+                    v.set(k)
+            if not names:
+                v.set(self.data.get("host", ""))
+        fill()
+
+        def rescan():
+            hub.kasa.rescan()
+            self.frame.after(5000, fill)
+        self.ttk.Button(f, text="Search again", command=rescan).pack(side="left", padx=4)
+        self.getters.append(lambda: ("host", names.get(v.get(), v.get())))
+        if self.owner_is_step():
+            f2 = self._row("Turn it")
+            m = self.tk.StringVar(value={"on": "On", "off": "Off"}.get(self.data.get("mode"), "Toggle"))
+            self.ttk.Combobox(f2, textvariable=m, values=["On", "Off", "Toggle"], state="readonly", width=8).pack(side="left")
+            self.getters.append(lambda: ("mode", m.get().lower()))
+        msg = "Tap = on/off, the tile shows the watts; hold = today's energy use."
+        if not hub.kasa.has_login():
+            msg = ("Your KP125M plugs need your TP-Link (Kasa app) login first: tray icon > Kasa account... "
+                   "Then press Search again.")
+        self.tk.Label(self.frame, text=msg, fg="#666", wraplength=440, justify="left").pack(fill="x")
+
+    def _roku(self):
+        if self.owner_is_step():
+            f = self._row("Roku")
+            devs = hub.roku.listing()
+            d = self.tk.StringVar(value=self.data.get("device") or (devs[0]["n"] if devs else ""))
+            self.ttk.Combobox(f, textvariable=d, values=[x["n"] for x in devs], width=26).pack(side="left")
+            self.getters.append(lambda: ("device", d.get()))
+            f2 = self._row("Open app")
+            apps = {}
+            for x in devs:
+                for aid, an in x["apps"]:
+                    apps.setdefault(an, aid)
+            cur = next((n for n, i in apps.items() if i == self.data.get("app")), "")
+            a = self.tk.StringVar(value=cur)
+            self.ttk.Combobox(f2, textvariable=a, values=["(none)"] + list(apps), width=26).pack(side="left")
+            self.getters.append(lambda: ("app", apps.get(a.get(), "")))
+            f3 = self._row("or press")
+            k = self.tk.StringVar(value=self.data.get("key", ""))
+            self.ttk.Combobox(f3, textvariable=k, values=["", "Home", "Play", "PowerOn", "PowerOff", "VolumeMute"],
+                              width=12).pack(side="left")
+            self.getters.append(lambda: ("key", k.get()))
+        else:
+            n = len(hub.roku.devs)
+            self.tk.Label(self.frame, text=("Found " + str(n) + " Roku" + ("s" if n != 1 else "") + ". " if n else "") +
+                          "One tile controls every Roku on your network: tap it for a remote with a Roku picker, "
+                          "app buttons, volume and power.\nIf a Roku doesn't respond: on the Roku go to Settings > "
+                          "System > Advanced system settings > Control by mobile apps > Network access, and pick Default.",
+                          fg="#666", wraplength=440, justify="left").pack(fill="x")
+
+    def _printer(self):
+        f, v = self._entry("host", "Printer IP", "", width=24)
+        found = {}
+
+        def search():
+            btn.config(text="Searching...", state="disabled")
+
+            def go():
+                lst = hub.find_printers()
+
+                def show():
+                    btn.config(text="Find printers", state="normal")
+                    found.clear()
+                    for p in lst:
+                        found[f"{p['name']}  ({p['ip']})"] = p["ip"]
+                    pick.config(values=list(found))
+                    if lst:
+                        pick.set(next(iter(found)))
+                        v.set(lst[0]["ip"])
+                    else:
+                        pick.set("None found - type the IP")
+                ui.call(show)
+            threading.Thread(target=go, daemon=True).start()
+        btn = self.ttk.Button(f, text="Find printers", command=search)
+        btn.pack(side="left", padx=4)
+        f2 = self._row("Found")
+        pick = self.ttk.Combobox(f2, values=[], state="readonly", width=34)
+        pick.pack(side="left")
+        pick.bind("<<ComboboxSelected>>", lambda e: v.set(found.get(pick.get(), v.get())))
+        self.tk.Label(self.frame, text="The screen talks to the printer itself (Moonraker), so it works with the PC off. "
+                      "Tip: give the printer a fixed IP in your router.", fg="#666", wraplength=440,
+                      justify="left").pack(fill="x")
+
+    def _pcstats(self):
+        self.tk.Label(self.frame, text="Shows CPU, GPU and memory use on the tile; tap it for the full panel. "
+                      "Run the app as administrator (tray menu) for the most details.",
+                      fg="#666", wraplength=440, justify="left").pack(fill="x")
+
     def _wait(self):
         self._entry("sec", "Seconds", "2", width=6)
 
@@ -1162,6 +1332,8 @@ class _TileDialog:
                     "command": lambda: "Run: " + s.get("cmd", "")[:30],
                     "xm4": lambda: s.get("mode", "connect").capitalize() + " " + s.get("device", "WH-1000XM4"),
                     "lights": lambda: "Lights " + ("on " + str(s.get("color", "")) if s.get("on", True) else "off"),
+                    "plug": lambda: "Plug " + s.get("mode", "toggle") + " " + s.get("host", ""),
+                    "roku": lambda: "Roku " + s.get("device", "") + (" app" if s.get("app") else " " + s.get("key", "")),
                     "wait": lambda: "Wait " + str(s.get("sec", 1)) + " s"}.get(t, lambda: t)()
             self.step_list.insert("end", f"  {i + 1}. {desc}")
 
@@ -1226,7 +1398,8 @@ class _StepDialog:
         w.resizable(False, False)
         names = {"open": "Open an app, file or website", "keys": "Keyboard shortcut", "text": "Type saved text",
                  "media": "Media key", "playlist": "Play a Spotify playlist", "powerplan": "Set the power plan",
-                 "command": "Run a command", "xm4": "Bluetooth headphones", "lights": "Govee lights", "wait": "Wait"}
+                 "command": "Run a command", "xm4": "Bluetooth headphones", "lights": "Govee lights",
+                 "plug": "Kasa smart plug", "roku": "Roku", "wait": "Wait"}
         self.names = names
         top = tk.Frame(w)
         top.pack(fill="x", padx=14, pady=(12, 6))
@@ -1279,4 +1452,5 @@ def setup(main_module):
     global ctx
     ctx = main_module
     load()
+    hub.setup(main_module)
     threading.Thread(target=xm4_thread, daemon=True).start()

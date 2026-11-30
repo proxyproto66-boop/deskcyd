@@ -194,10 +194,16 @@ struct UiState {
   uint32_t lightRGB2 = 0xFFD9A8; // a second strong colour from the cover (lights flash toward it)
   bool dbOn = true;              // decibel meter on Now Playing
   // voice commands
-  int voice = 0;                 // 0 off, 1 listening, 2 thinking, 3 showing the result
-  float micLevel = 0;
-  char heard[64] = "";
+  int voice = 0;                 // 0 off, 1 listening, 2 thinking, 3 showing the result (Jarvis screen)
+  float micLevel = 0;            // smoothed, 0..1
+  char heard[124] = "";          // what it heard (live while you talk, after the wake word)
   char voiceMsg[48] = "";
+  bool voiceWake = false;        // this one started from the wake word
+  uint32_t voiceNow = 0;         // frame time for the orb
+  float orbA = 0;                // orb spin angle
+  bool wakeOn = true;            // listening for the wake word (tap the mic to turn off)
+  bool wakeLive = false;         // the PC says it's listening
+  char wakeName[24] = "Hey Jarvis";
   float db = -60;                // music loudness, dB (0 = loudest possible)
   int lightMode = 0;             // RGB light: 0 album colour, 1 same as the ring
   int fps = 0;                   // last measured frame rate (Settings > About)
@@ -706,34 +712,141 @@ static void drawMicGlyph(Canvas &c, float x, float y, uint16_t col) {
 }
 static void drawMicBtn(Canvas &c, const UiState &s, uint16_t bg) {
   bool on = s.voice == 1;
-  c.fillCircle(MIC_CX, MIC_CY, 14, on ? rgb(255, 69, 58) : mix565(bg, C_WHITE, 38));
-  drawMicGlyph(c, MIC_CX, MIC_CY, C_WHITE);
+  uint16_t face = on ? rgb(255, 69, 58) : mix565(bg, C_WHITE, 38);
+  c.fillCircle(MIC_CX, MIC_CY, 14, face);
+  drawMicGlyph(c, MIC_CX, MIC_CY, on || s.wakeOn ? C_WHITE : mix565(face, C_WHITE, 150));
+  if (on) return;
+  if (!s.wakeOn) {                         // slash: wake word off
+    c.line(MIC_CX - 8, MIC_CY - 8, MIC_CX + 8, MIC_CY + 8, 4.2f, face);
+    c.line(MIC_CX - 8, MIC_CY - 8, MIC_CX + 8, MIC_CY + 8, 1.9f, C_WHITE);
+  } else if (s.wakeLive) {                 // green dot: listening for the wake word
+    c.fillCircle(MIC_CX + 10, MIC_CY - 10, 4.6f, bg);
+    c.fillCircle(MIC_CX + 10, MIC_CY - 10, 3.3f, rgb(48, 209, 88));
+  }
 }
-// the card at the bottom while listening / thinking / showing what was heard
-static void drawVoice(Canvas &c, const UiState &s, uint32_t now) {
-  if (!s.voice) return;
-  int x = 60, y = 222, w = SCR_W - 120, h = 84;
-  c.fillRoundRect(x, y, w, h, 22, rgb(32, 32, 34));
-  if (s.voice == 1) {
-    float p = 0.5f + 0.5f * sinf(now / 180.0f);
-    c.fillCircle(x + 34, y + 30, 9 + 3 * p, rgb(255, 69, 58));
-    c.text(x + 56, y + 18, "Listening...", F_BODYB, C_WHITE);
-    int bw = w - 80;
-    c.fillRoundRect(x + 40, y + 58, bw, 6, 3, rgb(60, 60, 64));
-    int lw = (int)(bw * (s.micLevel > 1 ? 1 : s.micLevel));
-    if (lw > 6) c.fillRoundRect(x + 40, y + 58, lw, 6, 3, C_WHITE);
-  } else if (s.voice == 2) {
-    c.text(x + 30, y + 18, "Thinking", F_BODYB, C_WHITE);
-    int dots = (now / 300) % 4;
-    for (int i = 0; i < dots; i++) c.fillCircle(x + 30 + c.textWidth("Thinking", F_BODYB) + 8 + i * 10, y + 34, 2.5f, C_WHITE);
-    if (s.heard[0]) c.textFit(x + 30, y + 50, s.heard, F_SUB, C_APPLE_GREY2, w - 60);
-  } else {
-    if (s.heard[0]) {
-      char q[72];
-      snprintf(q, sizeof(q), "\"%s\"", s.heard);
-      c.textFit(x + 24, y + 14, q, F_SMALL, C_APPLE_GREY2, w - 48);
+
+// ---------------- Jarvis screen: a glowing orb that listens ----------------
+#define ORB_CX 240
+#define ORB_CY 122
+#define ORB_N 120
+static float orbP[ORB_N][4];               // points on a sphere + a wobble phase
+static bool orbReady = false;
+static void orbSetup() {
+  for (int i = 0; i < ORB_N; i++) {        // spread evenly (golden angle spiral)
+    float y = 1 - 2 * (i + 0.5f) / ORB_N, r = sqrtf(1 - y * y), a = i * 2.39996f;
+    orbP[i][0] = cosf(a) * r; orbP[i][1] = y; orbP[i][2] = sinf(a) * r;
+    orbP[i][3] = (i * 37 % 100) * 0.0628f;
+  }
+  orbReady = true;
+}
+// wrapped, centered text; tail = keep the newest words when it doesn't fit
+static void textWrapCentered(Canvas &c, const char *t, int y, const AAFont &f, uint16_t col, int maxW, int lh, int maxLines, bool tail) {
+  static char lines[8][128];
+  int n = 0;
+  char cur[128] = "";
+  const char *p = t;
+  while (*p) {
+    while (*p == ' ') p++;
+    if (!*p) break;
+    const char *q = p;
+    while (*q && *q != ' ') q++;
+    char w[128];
+    int wl = (int)(q - p) > 120 ? 120 : (int)(q - p);
+    memcpy(w, p, wl);
+    w[wl] = 0;
+    p = q;
+    char trial[260];
+    snprintf(trial, sizeof(trial), "%s%s%s", cur, cur[0] ? " " : "", w);
+    if (cur[0] && c.textWidth(trial, f) > maxW) {
+      if (n < 8) strcpy(lines[n++], cur);
+      strcpy(cur, w);
+    } else {
+      strncpy(cur, trial, 127);
+      cur[127] = 0;
     }
-    c.textFit(x + 24, y + (s.heard[0] ? 44 : 30), s.voiceMsg, F_BODYB, C_WHITE, w - 48);
+  }
+  if (cur[0] && n < 8) strcpy(lines[n++], cur);
+  int first = 0, cnt = n;
+  if (n > maxLines) { cnt = maxLines; first = tail ? n - maxLines : 0; }
+  for (int i = 0; i < cnt; i++) {
+    char buf[136];
+    const char *L = lines[first + i];
+    if (n > maxLines && ((tail && i == 0) || (!tail && i == cnt - 1))) {
+      snprintf(buf, sizeof(buf), tail ? "...%s" : "%s...", L);
+      L = buf;
+    }
+    if (c.textWidth(L, f) > maxW) c.textFit(SCR_W / 2 - maxW / 2, y + i * lh, L, f, col, maxW);
+    else c.textCentered(SCR_W / 2, y + i * lh, L, f, col);
+  }
+}
+static void renderJarvis(Canvas &c, const UiState &s) {
+  if (!orbReady) orbSetup();
+  const uint16_t bg = rgb(3, 6, 12);
+  c.fillRect(c.ox, c.oy, c.w, c.h, bg);
+  float t = s.voiceNow / 1000.0f;
+  float L = s.voice == 1 ? (s.micLevel > 1 ? 1 : s.micLevel) : 0;
+  uint16_t col = s.voice == 2 ? rgb(150, 128, 255) : s.voice == 3 ? rgb(80, 226, 190) : rgb(80, 205, 255);
+  float R = 62 + 28 * L;
+  if (s.voice == 2) R = 60 + 3 * sinf(t * 7);
+  // glow
+  c.fillCircle(ORB_CX, ORB_CY, R * 2.0f, col, 9);
+  c.fillCircle(ORB_CX, ORB_CY, R * 1.65f, col, 10);
+  c.fillCircle(ORB_CX, ORB_CY, R * 1.35f, col, 12);
+  c.fillCircle(ORB_CX, ORB_CY, R * 1.1f, col, 14);
+  // rings around it
+  float a = s.orbA;
+  for (int ring = 0; ring < 2; ring++) {
+    float rr = R * (ring ? 1.52f : 1.3f), tilt = ring ? 1.25f : 1.05f, roll = ring ? -0.55f : 0.35f;
+    float spin = ring ? -a * 0.8f : a * 0.55f;
+    const int SEG = 72;
+    float px = 0, py = 0, pz = 0;
+    for (int k = 0; k <= SEG; k++) {
+      float th = k * 6.2832f / SEG + spin;
+      float rad = rr * (1 + (ring == 0 ? 0.07f * L * sinf(th * 6 + t * 9) : 0));
+      float x = cosf(th) * rad, y = 0, z = sinf(th) * rad;
+      float y1 = y * cosf(tilt) - z * sinf(tilt), z1 = y * sinf(tilt) + z * cosf(tilt);   // tip it over
+      float x2 = x * cosf(roll) - y1 * sinf(roll), y2 = x * sinf(roll) + y1 * cosf(roll);
+      if (k > 0 && (ring == 0 || (k & 1))) {
+        float d = ((pz + z1) / (2 * rr) + 1) * 0.5f;                                     // 0 back .. 1 front
+        c.line(ORB_CX + px, ORB_CY + py, ORB_CX + x2, ORB_CY + y2, 1.1f + d * 0.8f, mix565(bg, col, (uint8_t)(50 + 170 * d)));
+      }
+      px = x2; py = y2; pz = z1;
+    }
+  }
+  // core
+  for (int k = 0; k < 6; k++) {          // bright center fading out
+    float f = k / 5.0f;
+    c.fillCircle(ORB_CX, ORB_CY, R * (0.66f - 0.1f * k), k < 3 ? mix565(bg, col, (uint8_t)(60 + 150 * f)) : mix565(col, C_WHITE, (uint8_t)(255 * (f - 0.4f))), 150);
+  }
+  // the sphere of points: back half first, then the front half over the core
+  float ca = cosf(a), sa = sinf(a), cb = cosf(0.38f), sb = sinf(0.38f);
+  for (int pass = 0; pass < 2; pass++) {
+    for (int i = 0; i < ORB_N; i++) {
+      float x = orbP[i][0], y = orbP[i][1], z = orbP[i][2];
+      float x1 = x * ca + z * sa, z1 = -x * sa + z * ca;
+      float y1 = y * cb - z1 * sb, z2 = y * sb + z1 * cb;
+      if ((z2 >= 0) != (pass == 1)) continue;
+      float w = 1 + 0.2f * L * sinf(orbP[i][3] + t * 8) + 0.025f * sinf(orbP[i][3] * 3 + t * 1.7f);
+      float d = (z2 + 1) * 0.5f;
+      c.fillCircle(ORB_CX + x1 * R * w, ORB_CY + y1 * R * w, 0.9f + 1.7f * d,
+                   mix565(bg, mix565(col, C_WHITE, (uint8_t)(40 + 150 * d)), (uint8_t)(60 + 195 * d)));
+    }
+  }
+  // words
+  const uint16_t grey = rgb(120, 140, 160);
+  if (s.voice == 1) c.textCentered(SCR_W / 2, 10, "Listening", F_SMALL, grey);
+  else if (s.voice == 2) c.textCentered(SCR_W / 2, 10, "Working on it", F_SMALL, grey);
+  if (s.voice == 3) {
+    if (s.heard[0]) {
+      char q[132];
+      snprintf(q, sizeof(q), "\"%s\"", s.heard);
+      textWrapCentered(c, q, 236, F_SMALL, grey, 420, 20, 1, false);
+    }
+    textWrapCentered(c, s.voiceMsg, s.heard[0] ? 262 : 248, F_TITLE, C_WHITE, 440, 30, 1, false);
+  } else if (s.heard[0]) {
+    textWrapCentered(c, s.heard, 240, F_BODY, C_WHITE, 420, 27, 2, true);
+  } else if (s.voice == 1) {
+    textWrapCentered(c, "Say a command", 250, F_BODY, grey, 420, 27, 1, false);
   }
 }
 
@@ -1544,9 +1657,9 @@ static void drawPowerOn(Canvas &c, float p) {
 static void renderScreen(Canvas &c, const UiState &s) {
   if (s.splash >= 0) { renderSplash(c, s); return; }
   if (s.otaProgress >= 0) { renderOta(c, s); return; }
+  if (s.voice) { renderJarvis(c, s); return; }
   if (s.locOpen) { renderLocPicker(c, s); return; }
   if (s.plOpen) { renderPlaylists(c, s); return; }
   renderPage(c, s, s.page);
-  if (s.voice) drawVoice(c, s, millis());
   if (s.term && s.termPower < 1) drawPowerOn(c, s.termPower);
 }

@@ -160,15 +160,33 @@ int main() {
     ctl.panel = 5;
     renderScreen(c, s); save(c, "control-pcstats.ppm");
     ctl.panel = 0;
-    s.voice = 1; s.micLevel = 0.6f; s.voiceNow = 1234; s.orbA = 0.8f; s.voiceWake = true;
-    renderScreen(c, s); save(c, "voice-listening0.ppm");
-    strcpy(s.heard, "Turn the lights blue and set a timer for ten minutes please");
+    // air quality (VOC meter)
+    {
+      CtlTile &v = ctl.t[8];
+      memset(&v, 0, sizeof(v));
+      strcpy(v.id, "v1"); strcpy(v.lb, "Printer room air"); v.k = 'v'; v.ic = IC_WAVE; v.c = rgb(48, 209, 88);
+      nair = 1; air[0] = AirSt(); strcpy(air[0].id, "v1"); strcpy(air[0].ip, "192.168.1.70");
+      AirSt &a = air[0];
+      a.seen = a.online = a.sensor = true; a.base = true; a.manual = true; a.histBase = true;
+      a.ratio = 2.6f; a.index = 148; a.level = 1;
+      for (int i = 0; i < AIR_HIST; i++) { float t = i / (float)AIR_HIST; a.hist[i] = t < 0.4f ? 1.0f + 0.1f * sinf(i * 0.3f) : t < 0.7f ? 1.0f + (t - 0.4f) * 14 : 5.2f - (t - 0.7f) * 8.7f; }
+      a.histN = AIR_HIST;
+      ctlLayout();
+      renderScreen(c, s); save(c, "control-air-tile.ppm");
+      ctl.panel = 6; ctl.aslot = 0;
+      renderScreen(c, s); save(c, "control-air.ppm");
+      ctl.cancelAsk = true;
+      renderScreen(c, s); save(c, "control-air-confirm.ppm");
+      ctl.cancelAsk = false;
+      a.ratio = 5.4f; a.level = 2; a.calib = false;
+      ctl.panel = 0; ctlLayout();
+      renderScreen(c, s); save(c, "control-air-red.ppm");
+    }
+    s.voice = 1; s.micLevel = 0.6f;
     renderScreen(c, s); save(c, "voice-listening.ppm");
-    s.voice = 2; s.micLevel = 0;
-    renderScreen(c, s); save(c, "voice-thinking.ppm");
     s.voice = 3; strcpy(s.heard, "Turn the lights blue."); strcpy(s.voiceMsg, "Lights blue");
     renderScreen(c, s); save(c, "voice-result.ppm");
-    s.voice = 0; s.heard[0] = 0; s.voiceWake = false;
+    s.voice = 0;
   }
   // icon sheet: every icon on one page
   ctl.n = IC_COUNT > 12 ? 12 : IC_COUNT;

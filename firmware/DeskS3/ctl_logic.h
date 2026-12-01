@@ -227,6 +227,24 @@ void ctlTimers(uint32_t now) {
     timerBeepAt = now;
     showToast("Timer done");
   }
+  // air quality: warn on any page when it turns red, and again every 15 minutes while it stays red
+  for (int i = 0; i < nair; i++) {
+    AirSt &a = air[i];
+    if (!airLive(a)) continue;
+    if (a.level >= 2 && (a.alerted < 2 || now - a.alertAt > 15 * 60000UL)) {
+      a.alerted = 2;
+      a.alertAt = now;
+      char m[48];
+      if (a.base) snprintf(m, sizeof(m), "Air quality high (%.1fx) - ventilate", a.ratio);
+      else snprintf(m, sizeof(m), "Air quality high - ventilate");
+      showToast(m);
+      timerBeeps = 4;
+      timerBeepAt = now;
+      lastActivity = now;                    // wake the screen if it was dimmed
+    } else if (a.level < 2) {
+      a.alerted = a.level;
+    }
+  }
   if (timerBeeps > 0 && (int32_t)(now - timerBeepAt) >= 0) {
     sound::tick(max(ui.chirpVol, 45));
     timerBeeps--;
@@ -347,6 +365,14 @@ void ctlTapTile(int i, int x, int y) {
     drawAll();
     return;
   }
+  if (t.k == 'v') {
+    int as = airSlotOf(t.id);
+    if (as < 0) return;
+    ctl.aslot = as; ctl.panel = 6; ctl.cancelAsk = false;
+    air[as].nextAt = 0; air[as].histAt = 0;  // fresh numbers + graph now
+    drawAll();
+    return;
+  }
   if (t.k == 'r') { ctl.panel = 3; queueCmd("rklist"); drawAll(); return; }
   if (t.k == 's') { ctl.panel = 5; queueCmd("stats"); drawAll(); return; }
   if (t.cf) { ctl.confirm = i; drawAll(); return; }
@@ -419,6 +445,34 @@ void rkSend(int hit) {
 void ctlPanelTap(int x, int y) {
   bool close = x > CLOSE_CX - 40 && y < CLOSE_CY + 34;
   if (ctl.panel >= 3) {
+    if (ctl.panel == 6) {                                  // air quality
+      if (ctl.cancelAsk) {
+        ctl.cancelAsk = false;
+        if (y > 186 && y < 250 && x > 240 && x < 420) {
+          chirp();
+          char c[24];
+          snprintf(c, sizeof(c), "air:%d:start", ctl.aslot);
+          queueCmd(c);
+          showToast("Calibrating for 10 minutes");
+        }
+        drawAll();
+        return;
+      }
+      if (close) { chirp(); ctl.panel = 0; drawAll(); return; }
+      if (ctl.aslot < nair && x < 196 && y >= AP_BTN_Y - 6 && y < AP_BTN_Y + 52) {
+        AirSt &a = air[ctl.aslot];
+        if (!a.online || !a.sensor) return;
+        chirp();
+        if (a.calib) {
+          char c[24];
+          snprintf(c, sizeof(c), "air:%d:cancel", ctl.aslot);
+          queueCmd(c);
+          showToast("Calibration cancelled");
+        } else ctl.cancelAsk = true;
+        drawAll();
+      }
+      return;
+    }
     if (ctl.panel == 4 && ctl.cancelAsk) {
       ctl.cancelAsk = false;
       if (y > 170 && y < 232 && x > 240 && x < 400) {
@@ -582,7 +636,7 @@ void animateControl(uint32_t now) {
     if (ctl.panel >= 3) { if (!ctl.cancelAsk) drawAll(); }
     else if (!ctl.panel && ui.idleP <= 0)
       for (int i = 0; i < ctl.n; i++)
-        if ((ctl.t[i].k == 'p' || ctl.t[i].k == 's') && ctl.t[i].pg == ctl.sub) redrawTile(i);
+        if ((ctl.t[i].k == 'p' || ctl.t[i].k == 's' || ctl.t[i].k == 'v') && ctl.t[i].pg == ctl.sub) redrawTile(i);
   }
   // busy tiles (connecting headphones...) pulse
   static uint32_t lastBusy = 0;
@@ -663,6 +717,24 @@ bool ctlApplyTiles(const String &body, const char *ver, bool save) {
   for (int i = 0; i < nk; i++) prn[i] = keep[i];
   nprn = nk;
   if (ctl.panel == 4 && ctl.pslot >= nprn) ctl.panel = 0;
+  // VOC meters: same idea
+  static AirSt akeep[AIR_MAX];
+  int na = 0;
+  for (int i = 0; i < n && na < AIR_MAX; i++) {
+    if (tilesTmp[i].k != 'v') continue;
+    int old = airSlotOf(tilesTmp[i].id);
+    if (old >= 0) akeep[na] = air[old];
+    else { akeep[na] = AirSt(); strncpy(akeep[na].id, tilesTmp[i].id, sizeof(akeep[na].id) - 1); }
+    if (strcmp(akeep[na].ip, tilesTmp[i].ip) != 0) {
+      strncpy(akeep[na].ip, tilesTmp[i].ip, sizeof(akeep[na].ip) - 1);
+      akeep[na].ip[sizeof(akeep[na].ip) - 1] = 0;
+      akeep[na].seen = akeep[na].online = false; akeep[na].histN = 0; akeep[na].nextAt = akeep[na].histAt = 0;
+    }
+    na++;
+  }
+  for (int i = 0; i < na; i++) air[i] = akeep[i];
+  nair = na;
+  if (ctl.panel == 6 && ctl.aslot >= nair) ctl.panel = 0;
   ctlLayout();
   if (!same) { ctl.pressed = -1; ctl.confirm = -1; }
   strncpy(ctl.ver, ver, sizeof(ctl.ver) - 1);
@@ -1048,18 +1120,6 @@ void ctlVoiceDo(JsonArray acts) {            // call with mtx held
   }
 }
 
-// show the answer on the Jarvis screen and do the screen-side actions; call with mtx held
-void voiceShow(JsonDocument &d) {
-  strncpy(ui.heard, d["heard"] | "", sizeof(ui.heard) - 1);
-  strncpy(ui.voiceMsg, d["toast"] | "", sizeof(ui.voiceMsg) - 1);
-  ui.heard[sizeof(ui.heard) - 1] = 0;
-  ui.voiceMsg[sizeof(ui.voiceMsg) - 1] = 0;
-  ctlVoiceDo(d["do"].as<JsonArray>());
-  ui.voice = 3;
-  voiceUntil = millis() + 1200;          // then back to the page you were on
-  if (ui.page == 1 && !ctl.panel) ctl.netDirty = true;
-}
-
 void netVoice() {
   char tok[40];
   LOCK();
@@ -1089,14 +1149,96 @@ void netVoice() {
     ctl.tokDirty = true;
     pair = true;
   } else if (code == 200 && !deserializeJson(d, body)) {
-    voiceShow(d);
+    strncpy(ui.heard, d["heard"] | "", sizeof(ui.heard) - 1);
+    strncpy(ui.voiceMsg, d["toast"] | "", sizeof(ui.voiceMsg) - 1);
+    ui.heard[sizeof(ui.heard) - 1] = 0;
+    ui.voiceMsg[sizeof(ui.voiceMsg) - 1] = 0;
+    ctlVoiceDo(d["do"].as<JsonArray>());
+    ui.voice = 3;
+    voiceUntil = millis() + (ui.heard[0] ? 3500 : 2500);
   } else {
     strcpy(ui.voiceMsg, code > 0 ? "The PC app needs updating" : "Couldn't reach the PC");
     ui.voice = 3;
-    voiceUntil = millis() + 2000;
+    voiceUntil = millis() + 2500;
   }
   nf.full = true;
   if (ui.page == 1 && !ctl.panel) ctl.netDirty = true;
   UNLOCK();
   if (pair) ctlNetPairStart("");
+}
+
+
+// ---- VOC meter: the screen asks it directly (works with the PC off) ----
+void ctlNetAir() {
+  uint32_t now = millis();
+  for (int slot = 0; slot < AIR_MAX; slot++) {
+    char ip[32];
+    bool wantHist;
+    LOCK();
+    if (slot >= nair || !air[slot].ip[0] || (int32_t)(now - air[slot].nextAt) < 0) { UNLOCK(); continue; }
+    AirSt &A = air[slot];
+    bool watching = ui.page == 1 && ctl.panel == 6 && ctl.aslot == slot;
+    A.nextAt = now + (!A.online && A.seen ? 20000 : watching ? 2000 : 5000);
+    wantHist = !A.histAt || (int32_t)(now - A.histAt) >= (watching ? 15000 : 60000);
+    strcpy(ip, A.ip);
+    UNLOCK();
+    String body;
+    int code = prnGet(ip, wantHist ? "/api/voc?hist=1" : "/api/voc", body, 1500);
+    JsonDocument d;
+    bool ok = code == 200 && !deserializeJson(d, body);
+    LOCK();
+    if (slot < nair && strcmp(air[slot].ip, ip) == 0) {
+      AirSt &a = air[slot];
+      if (!ok) {
+        a.online = false;
+      } else {
+        a.seen = a.online = true;
+        a.sensor = d["sensor"] | false;
+        a.index = d["index"] | 0;
+        a.ratio = d["ratio"] | 0.0f;
+        a.level = d["level"] | 0;
+        a.base = d["base"] | false;
+        a.manual = d["manual"] | false;
+        a.calib = d["calib"] | false;
+        a.stale = d["stale"] | false;
+        a.calibLeft = d["calibLeft"] | 0;
+        a.warmLeft = d["warmLeft"] | 0;
+        a.yellow = d["yellow"] | 2.0f;
+        a.red = d["red"] | 4.0f;
+        if (wantHist) {
+          JsonArray h = d[a.base ? "histR" : "histI"].as<JsonArray>();
+          int total = 0;
+          for (JsonVariant v : h) { (void)v; total++; }
+          int skip = total > AIR_HIST ? total - AIR_HIST : 0, k = 0, i = 0;
+          for (JsonVariant v : h) {
+            if (i++ < skip) continue;
+            a.hist[k++] = v.as<float>();
+          }
+          a.histN = k;
+          a.histBase = a.base;
+          a.histAt = now;
+        }
+      }
+      ctl.netDirty = true;
+    }
+    UNLOCK();
+  }
+}
+
+void ctlNetAirCmd(int slot, const char *act) {    // start / cancel the meter's clean-air calibration
+  char ip[32] = "";
+  LOCK();
+  if (slot >= 0 && slot < nair) strcpy(ip, air[slot].ip);
+  UNLOCK();
+  if (!ip[0]) return;
+  int code = prnPost(ip, String("/api/calibrate?action=") + act);
+  LOCK();
+  if (slot < nair) {
+    air[slot].nextAt = 0;
+    air[slot].histAt = 0;
+    if (code != 200) snprintf(air[slot].msg, sizeof(air[slot].msg), "The meter didn't answer (%d)", code);
+    else air[slot].msg[0] = 0;
+    ctl.netDirty = true;
+  }
+  UNLOCK();
 }

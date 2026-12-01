@@ -37,7 +37,6 @@ import unicodedata
 import control
 import hub
 import voice
-import wake
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -93,7 +92,6 @@ state = {
 }
 lyrics = {"key": "", "id": "", "blob": {}}     # synced lyrics for the current song, per screen profile
 viz_sens = 1                                    # visualizer sensitivity from the screen: 0 calm, 1 normal, 2 wild
-audio_now = {"db": -90.0}                     # loudness of what the PC is playing (dBFS)
 viz_clients = {}                                # screen IP -> last time it asked for /api/now
 media = {p: {"art": b"", "text": b"", "aid": "", "tid": ""} for p in PROFILES}   # per screen size
 app_latest = 0            # newest PC app on the website
@@ -1176,7 +1174,6 @@ def viz_thread():
                 rms = float(np.sqrt(np.mean(buf[-1024:] ** 2))) if got or gate > 0 else 0.0
                 db_now = 20 * np.log10(rms + 1e-9)
                 db_meter = db_now if db_now > db_meter else db_meter - 20 * dt
-                audio_now["db"] = db_meter
                 dbb = int(np.clip((db_meter + 60) / 60 * 255, 0, 255))
                 pkt = b"V2" + bytes((level * 255).astype(np.uint8)) + bytes([int(k * 255), dbb])
                 now = time.time()
@@ -1902,7 +1899,6 @@ def main():
     control.setup(sys.modules[__name__])      # Control center tiles (before the server answers)
     control.ui.start()
     voice.setup(sys.modules[__name__])
-    wake.setup(sys.modules[__name__])
     threading.Thread(target=media_thread, daemon=True).start()
     threading.Thread(target=media_watchdog, daemon=True).start()
     threading.Thread(target=beacon_thread, daemon=True).start()

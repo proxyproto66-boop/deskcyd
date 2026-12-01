@@ -23,13 +23,13 @@ static const char *CTL_ICON_NAMES[IC_COUNT] = {"star", "app", "folder", "globe",
 
 struct CtlTile {
   char id[12];
-  char k;                 // 'a' runs on the PC, 'l' lights, 'm' timer, 'p' printer, 'r' Roku, 's' PC stats
+  char k;                 // 'a' runs on the PC, 'l' lights, 'm' timer, 'p' printer, 'r' Roku, 's' PC stats, 'v' air (VOC meter)
   char lb[28], sb[28], bd[8];
   uint8_t ic;
   uint16_t c;
   bool w, on, bz, cf;     // wide, lit, busy, ask before running
   int min;                // timer minutes
-  char ip[32];            // printer address
+  char ip[32];            // printer / VOC meter address
   // timer state (kept on the screen)
   bool tRun;
   uint32_t tEnd;
@@ -87,6 +87,29 @@ struct PcStats {
 };
 PcStats pcs;
 
+// ---- Air quality: the VOC meter (ESP32 + SGP40), polled by the screen itself ----
+#define AIR_MAX 2
+#define AIR_HIST 360              // the meter's 3-hour graph (one point per 30 s)
+struct AirSt {
+  char id[12] = "";
+  char ip[32] = "";
+  bool seen = false, online = false, sensor = false;
+  float ratio = 0;                // x clean air
+  int index = 0, level = 0;       // VOC index, 0 good / 1 elevated / 2 high
+  bool base = false, manual = false, calib = false, stale = false;
+  int calibLeft = 0, warmLeft = 0;
+  float yellow = 2, red = 4;      // the meter's alert levels
+  float hist[AIR_HIST];
+  int histN = 0;
+  bool histBase = false;          // hist is x clean air (else VOC index)
+  uint32_t nextAt = 0, histAt = 0;
+  int alerted = 0;                // level we last warned about
+  uint32_t alertAt = 0;
+  char msg[40] = "";
+};
+AirSt air[AIR_MAX];
+int nair = 0;
+
 // ---- Roku players (through the PC) ----
 #define RK_MAX 6
 #define RK_APPS 10
@@ -114,8 +137,9 @@ struct CtlState {
   int pressed = -1;
   float pressK = 1, pressV = 0;
   int pressDrawn = -1;
-  int panel = 0;          // 0 tiles, 1 lights (all), 2 each bulb, 3 Roku, 4 printer, 5 PC stats
+  int panel = 0;          // 0 tiles, 1 lights (all), 2 each bulb, 3 Roku, 4 printer, 5 PC stats, 6 air
   int pslot = 0;          // printer shown in panel 4
+  int aslot = 0;          // VOC meter shown in panel 6
   bool cancelAsk = false; // "Cancel this print?"
   int rkPressed = -1;     // Roku button being pressed (for feedback)
   volatile bool netDirty = false;   // new printer / stats / Roku numbers arrived
@@ -344,6 +368,64 @@ static void fmtDur(int sec, char *out, int n) {
   else snprintf(out, n, "%d min", m < 1 ? 1 : m);
 }
 
+// ---- air quality helpers ----
+static int airSlotOf(const char *id) {
+  for (int i = 0; i < nair; i++) if (strcmp(air[i].id, id) == 0) return i;
+  return -1;
+}
+static bool airLive(const AirSt &a) { return a.online && a.sensor && (a.base || a.index > 0); }
+static uint16_t airColor(int lv) { return lv >= 2 ? rgb(255, 69, 58) : lv == 1 ? C_APPLE_YELLOW : C_APPLE_GREEN; }
+static const char *airWord(const AirSt &a) {
+  if (!a.online) return a.seen ? "Offline" : "Connecting...";
+  if (!a.sensor) return "No sensor";
+  if (!a.base && a.index <= 0) return "Starting";
+  return a.level >= 2 ? "High" : a.level == 1 ? "Elevated" : "Good";
+}
+static void fmtAir(const AirSt &a, char *o, int n) {
+  if (a.base) snprintf(o, n, a.ratio >= 10 ? "%.0fx" : "%.1fx", a.ratio);
+  else snprintf(o, n, "VOC %d", a.index);
+}
+static int airPointLevel(const AirSt &a, float v) {
+  if (a.histBase) return v >= a.red ? 2 : v >= a.yellow ? 1 : 0;
+  return v > 250 ? 2 : v > 150 ? 1 : 0;
+}
+static float airY(const AirSt &a, float v, int y, int h) {
+  float t;
+  if (a.histBase) {                                  // log scale 0.5x .. 8x
+    if (v < 0.5f) v = 0.5f;
+    if (v > 8) v = 8;
+    t = (log2f(v) + 1) / 4;
+  } else {
+    if (v < 0) v = 0;
+    if (v > 500) v = 500;
+    t = v / 500.0f;
+  }
+  return y + h - 3 - t * (h - 6);
+}
+// the last `span` points of the graph, newest at the right edge
+static void airGraph(Canvas &c, const AirSt &a, int x, int y, int w, int h, int span, bool guides) {
+  if (guides) {
+    float ys[3];
+    int ng = 0;
+    if (a.histBase) { ys[ng++] = airY(a, 1, y, h); ys[ng++] = airY(a, a.yellow, y, h); ys[ng++] = airY(a, a.red, y, h); }
+    else ys[ng++] = airY(a, 100, y, h);
+    uint16_t gc[3] = {rgb(72, 72, 74), mix565(C_APPLE_CARD, C_APPLE_YELLOW, 110), mix565(C_APPLE_CARD, rgb(255, 69, 58), 110)};
+    for (int g = 0; g < ng; g++)
+      for (int xx = x; xx < x + w; xx += 7) c.fillRect(xx, (int)ys[g], 4, 1, gc[g]);
+  }
+  int n = a.histN < span ? a.histN : span;
+  if (n < 2) return;
+  float px = 0, py = 0;
+  for (int i = 0; i < n; i++) {
+    float v = a.hist[a.histN - n + i];
+    float xx = x + w - 1 - (n - 1 - i) * (w - 1) / (float)(span - 1);
+    float yy = airY(a, v, y, h);
+    if (i) c.line(px, py, xx, yy, guides ? 2.2f : 1.8f, airColor(airPointLevel(a, v)));
+    px = xx;
+    py = yy;
+  }
+}
+
 // ---------------- a tile ----------------
 static void drawCtlTile(Canvas &c, const UiState &s, int i, int x, int y, int w, int h, float k, uint32_t now) {
   const CtlTile &t = ctl.t[i];
@@ -385,6 +467,18 @@ static void drawCtlTile(Canvas &c, const UiState &s, int i, int x, int y, int w,
       if (t.w) snprintf(sub, sizeof(sub), "CPU %d%%  GPU %d%%  RAM %d%%", pcs.cpu, pcs.gpu < 0 ? 0 : pcs.gpu, pcs.ramPct);
       else snprintf(sub, sizeof(sub), "C %d%%  G %d%%", pcs.cpu, pcs.gpu < 0 ? 0 : pcs.gpu);
     } else strcpy(sub, "Waiting for PC");
+  } else if (t.k == 'v') {
+    int as = airSlotOf(t.id);
+    if (as >= 0) {
+      const AirSt &a = air[as];
+      on = airLive(a);
+      col = airColor(a.level);
+      if (on) {
+        char v[16];
+        fmtAir(a, v, sizeof(v));
+        snprintf(sub, sizeof(sub), "%s  %s", v, airWord(a));
+      } else strncpy(sub, airWord(a), sizeof(sub) - 1);
+    }
   }
   // pressed: shrinks a little around its middle
   int dw = (int)lroundf(w * (1 - k) / 2), dh = (int)lroundf(h * (1 - k) / 2);
@@ -410,6 +504,10 @@ static void drawCtlTile(Canvas &c, const UiState &s, int i, int x, int y, int w,
       c.fillRoundRect(bx, y + 22, imax(4, (int)(bw * prn[ps].prog)), 4, 2, C_WHITE);
     }
   }
+  if (t.k == 'v') {                                   // last half hour, next to the icon
+    int as = airSlotOf(t.id);
+    if (as >= 0 && on) airGraph(c, air[as], x + 52, y + 10, w - 64, 28, 60, false);
+  }
   c.textFit(x + 11, y + h - 39, t.lb, F_LABEL, C_WHITE, w - 17);
   if (sub[0]) c.textFit(x + 11, y + h - 21, sub, F_SUB, on ? mix565(bg, C_WHITE, 200) : C_APPLE_GREY2, w - 17);
 }
@@ -431,7 +529,10 @@ static void drawCtlTop(Canvas &c, const UiState &s) {
     char t[8], ap[4], all[14];
     fmtClock(s, tmv.tm_hour, tmv.tm_min, t, ap);
     snprintf(all, sizeof(all), ap[0] ? "%s %s" : "%s", t, ap);
-    c.text(14, 5, all, F_BODYB, C_WHITE);
+    int tw = c.text(14, 5, all, F_BODYB, C_WHITE);
+    int worst = -1;                                   // air quality at a glance
+    for (int i = 0; i < nair; i++) if (airLive(air[i]) && air[i].level > worst) worst = air[i].level;
+    if (worst >= 0) c.fillCircle(14 + tw + 12, 17, 5, airColor(worst));
   }
   drawMicBtn(c, s, C_BLACK);
   if (updateAvailable(s)) {
@@ -748,6 +849,83 @@ static void renderPcStats(Canvas &c, const UiState &s) {
   if (!pcs.admin) c.text(32, 288, "Tip: restart the PC app as administrator for the CPU temperature", F_SUB, C_APPLE_GREY2);
 }
 
+// ---------------- air quality panel ----------------
+#define AP_BTN_Y 266
+static void renderAir(Canvas &c, const UiState &s) {
+  c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK);
+  drawCloseButton(c);
+  if (ctl.aslot < 0 || ctl.aslot >= nair) return;
+  const AirSt &a = air[ctl.aslot];
+  const char *name = "Air";
+  for (int i = 0; i < ctl.n; i++) if (strcmp(ctl.t[i].id, a.id) == 0) name = ctl.t[i].lb;
+  c.textFit(20, 20, name, F_TITLE, C_WHITE, 250);
+  bool live = airLive(a);
+  const char *word = airWord(a);
+  uint16_t lc = airColor(a.level);
+  int nx = 20 + c.textWidth(name, F_TITLE) + 12, cw = c.textWidth(word, F_SUB) + 20;
+  c.fillRoundRect(nx, 26, cw, 24, 12, live ? lc : rgb(60, 60, 64));
+  c.text(nx + 10, 30, word, F_SUB, live ? rgb(16, 16, 18) : C_WHITE);
+  if (!a.online) {
+    c.textCentered(SCR_W / 2, 130, a.seen ? "The VOC meter isn't answering" : "Connecting...", F_BODY, C_WHITE);
+    char ad[48];
+    snprintf(ad, sizeof(ad), "Address: %s", a.ip);
+    c.textCentered(SCR_W / 2, 166, ad, F_SMALL, C_APPLE_GREY2);
+    return;
+  }
+  if (!a.sensor) {
+    c.textCentered(SCR_W / 2, 130, "The meter can't find its sensor", F_BODY, C_WHITE);
+    c.textCentered(SCR_W / 2, 166, "Check the SGP40 wiring (SDA 21, SCL 22, 3V3, GND)", F_SMALL, C_APPLE_GREY2);
+    return;
+  }
+  // the big number
+  char big[12];
+  if (a.base) snprintf(big, sizeof(big), a.ratio >= 10 ? "%.0f" : "%.1f", a.ratio);
+  else strcpy(big, "--");
+  int bw = c.text(20, 64, big, F_TEMP, a.base ? lc : C_APPLE_GREY2);
+  c.text(20 + bw + 6, 86, "x", F_LARGE, a.base ? lc : C_APPLE_GREY2);
+  c.text(22, 128, a.base ? "clean air" : "learning clean air", F_BODY, C_WHITE);
+  // right side: VOC index + status
+  char ln[48];
+  if (a.index > 0) snprintf(ln, sizeof(ln), "VOC index %d", a.index); else strcpy(ln, "VOC index ...");
+  c.textRight(SCR_W - 20, 72, ln, F_BODY, C_WHITE);
+  char d[16];
+  if (a.calib) {
+    fmtDur(a.calibLeft, d, sizeof(d));
+    snprintf(ln, sizeof(ln), "Calibrating, %s left", d);
+    c.textRight(SCR_W - 20, 100, ln, F_SMALL, C_WHITE);
+  } else if (a.warmLeft > 0) {
+    fmtDur(a.warmLeft, d, sizeof(d));
+    snprintf(ln, sizeof(ln), "Warming up, %s left", d);
+    c.textRight(SCR_W - 20, 100, ln, F_SMALL, C_APPLE_GREY2);
+  } else if (a.stale) {
+    c.textRight(SCR_W - 20, 100, "Baseline looks out of date", F_SMALL, C_APPLE_YELLOW);
+  }
+  c.textRight(SCR_W - 20, 124, !a.base ? "No baseline yet" : a.manual ? "Baseline: set by you" : "Baseline: automatic",
+              F_SMALL, C_APPLE_GREY2);
+  // 3-hour graph
+  c.fillRoundRect(16, 156, SCR_W - 32, 100, 16, C_APPLE_CARD);
+  airGraph(c, a, 30, 166, SCR_W - 60, 80, AIR_HIST, true);
+  c.textRight(SCR_W - 28, 160, a.histBase ? "3 h, times clean air" : "3 h, VOC index", F_SUB, C_APPLE_GREY2);
+  if (a.histN < 2) c.textCentered(SCR_W / 2, 196, "The graph fills in over the next few minutes", F_SMALL, C_APPLE_GREY2);
+  // button
+  c.fillRoundRect(16, AP_BTN_Y, 170, 44, 22, a.calib ? rgb(58, 58, 60) : C_APPLE_BLUE);
+  c.textCentered(101, AP_BTN_Y + 22 - F_BODYB.lineH / 2, a.calib ? "Cancel" : "Set clean air", F_BODYB, C_WHITE);
+  snprintf(ln, sizeof(ln), "Alerts at %.1fx and %.1fx", a.yellow, a.red);
+  c.text(204, AP_BTN_Y + 4, ln, F_SMALL, C_APPLE_GREY2);
+  c.text(204, AP_BTN_Y + 24, a.msg[0] ? a.msg : "Change them on the meter's web page", F_SUB, a.msg[0] ? rgb(255, 120, 110) : C_APPLE_GREY2);
+  if (ctl.cancelAsk) {                                 // "start calibrating?"
+    c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK, 190);
+    c.fillRoundRect(50, 60, 380, 200, 22, rgb(36, 36, 38));
+    c.text(72, 80, "Set clean air now?", F_TITLE, C_WHITE);
+    c.text(72, 118, "Nothing printing, room aired out,", F_SMALL, C_APPLE_GREY2);
+    c.text(72, 140, "meter on for an hour. Takes 10 minutes.", F_SMALL, C_APPLE_GREY2);
+    c.fillRoundRect(72, 196, 160, 44, 22, rgb(58, 58, 60));
+    c.textCentered(152, 206, "Not now", F_BODYB, C_WHITE);
+    c.fillRoundRect(248, 196, 160, 44, 22, C_APPLE_BLUE);
+    c.textCentered(328, 206, "Start", F_BODYB, C_WHITE);
+  }
+}
+
 // ---------------- the page ----------------
 static void renderControl(Canvas &c, const UiState &s) {
   if (ctl.panel == 1) { renderLightsPanel(c, s); drawToast(c, s); return; }
@@ -755,6 +933,7 @@ static void renderControl(Canvas &c, const UiState &s) {
   if (ctl.panel == 3) { renderRoku(c, s); drawToast(c, s); return; }
   if (ctl.panel == 4) { renderPrinter(c, s); drawToast(c, s); return; }
   if (ctl.panel == 5) { renderPcStats(c, s); drawToast(c, s); return; }
+  if (ctl.panel == 6) { renderAir(c, s); drawToast(c, s); return; }
   uint32_t now = millis();
   c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK);
   if (!ctl.loaded || ctl.n == 0) {

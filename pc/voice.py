@@ -367,12 +367,7 @@ def handle(text):
     return "Didn't catch a command", []
 
 
-def strip_wake(text):
-    """Drop a leading "Hey Jarvis" (the end of the wake word often gets recorded too)."""
-    return re.sub(r"^\W*((hey|hi|okay|ok|a)\W+)?(jarvis|jervis|travis)\b\W*", "", text or "", flags=re.I).strip()
-
-
-def run(pcm, cancelled=None):
+def run(pcm):
     """The whole job for one recording: -> dict for the screen."""
     if not _cli_path():
         return {"heard": "", "toast": "Voice isn't in this app build"}
@@ -382,10 +377,8 @@ def run(pcm, cancelled=None):
             return {"heard": "", "toast": "Voice download failed - retrying"}
         return {"heard": "", "toast": f"Getting voice ready... {_dl['pct']}%"}
     t0 = time.time()
-    text = strip_wake(transcribe(pcm))
+    text = transcribe(pcm)
     print(f"voice: '{text}' ({time.time() - t0:.1f} s)")
-    if cancelled and cancelled():
-        return {"heard": "", "toast": ""}
     if not text:
         return {"heard": "", "toast": "Didn't hear anything"}
     try:

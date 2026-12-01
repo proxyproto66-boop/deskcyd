@@ -44,6 +44,7 @@ TYPES = {
     "roku":      ("Roku remote (all your Rokus)", "Roku", "play", "#9B6BFF"),
     "printer":   ("3D printer (Klipper: SV08, U1...)", "Printer", "cube", "#F2994A"),
     "pcstats":   ("PC stats (CPU, GPU, RAM)", "PC", "chip", "#76B900"),
+    "air":       ("Air quality (VOC meter)", "Air", "wave", "#30D158"),
 }
 STEP_TYPES = ["open", "keys", "text", "media", "playlist", "powerplan", "command", "xm4", "lights", "plug", "roku",
               "wait"]
@@ -159,7 +160,7 @@ def _live(t):
         return on, False, sub2, ""
     if typ == "printer":
         return False, False, t.get("host", ""), ""
-    if typ == "pcstats":
+    if typ in ("pcstats", "air"):
         return False, False, "", ""
     if not sub:
         sub = {"playlist": "Spotify", "scene": "Scene", "keys": t.get("keys", ""), "media": t.get("media", ""),
@@ -185,7 +186,8 @@ def payload():
         fold = ctx.ascii_fold
         item = {
             "id": t.get("id", ""),
-            "k": {"lights": "l", "timer": "m", "roku": "r", "printer": "p", "pcstats": "s"}.get(typ, "a"),
+            "k": {"lights": "l", "timer": "m", "roku": "r", "printer": "p", "pcstats": "s",
+                  "air": "v"}.get(typ, "a"),
             "lb": fold(t.get("label") or TYPES.get(typ, ("", "Tile"))[1])[:26],
             "sb": fold(sub)[:26],
             "bd": fold(badge)[:7],
@@ -201,6 +203,8 @@ def payload():
             item["min"] = int(t.get("minutes", 25) or 25)
         if typ == "printer":
             item["ip"] = (t.get("host") or "").strip()[:30]
+        if typ == "air":                         # the screen asks the meter itself
+            item["ip"] = hub.resolve(t.get("host") or "voc-meter.local")[:30]
         out.append(item)
     return out
 
@@ -368,7 +372,7 @@ def run_action(a, top=False):
             return True, "Opening on " + hub.roku.devs.get(ip, {}).get("name", "Roku")
         hub.roku.key(ip, a.get("key") or "Home")
         return True, ""
-    if typ in ("printer", "pcstats"):
+    if typ in ("printer", "pcstats", "air"):
         return True, ""
     if typ == "wait":
         time.sleep(max(0.0, min(30.0, float(a.get("sec", 1) or 1))))
@@ -1191,6 +1195,40 @@ class _Fields:
         self.tk.Label(self.frame, text="The screen talks to the printer itself (Moonraker), so it works with the PC off. "
                       "Tip: give the printer a fixed IP in your router.", fg="#666", wraplength=440,
                       justify="left").pack(fill="x")
+
+    def _air(self):
+        f, v = self._entry("host", "Meter address", self.data.get("host") or "voc-meter.local", width=24)
+        found = {}
+
+        def search():
+            btn.config(text="Searching...", state="disabled")
+
+            def go():
+                lst = hub.find_voc()
+
+                def show():
+                    btn.config(text="Find meter", state="normal")
+                    found.clear()
+                    for p in lst:
+                        found[f"{p['name']}  ({p['ip']})"] = p["ip"]
+                    pick.config(values=list(found))
+                    if lst:
+                        pick.set(next(iter(found)))
+                        v.set(lst[0]["ip"])
+                    else:
+                        pick.set("None found - is it on Wi-Fi?")
+                ui.call(show)
+            threading.Thread(target=go, daemon=True).start()
+        btn = self.ttk.Button(f, text="Find meter", command=search)
+        btn.pack(side="left", padx=4)
+        f2 = self._row("Found")
+        pick = self.ttk.Combobox(f2, values=[], state="readonly", width=34)
+        pick.pack(side="left")
+        pick.bind("<<ComboboxSelected>>", lambda e: v.set(found.get(pick.get(), v.get())))
+        self.tk.Label(self.frame, text="The screen reads the VOC meter itself, so it works with the PC off. "
+                      "Tap the tile for the graph and Set clean air; the screen warns you on any page when "
+                      "the air turns red. Tip: an IP from Find meter is the most reliable.", fg="#666",
+                      wraplength=440, justify="left").pack(fill="x")
 
     def _pcstats(self):
         self.tk.Label(self.frame, text="Shows CPU, GPU and memory use on the tile; tap it for the full panel. "

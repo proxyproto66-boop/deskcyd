@@ -546,6 +546,70 @@ def _moonraker_at(ip):
     return None
 
 
+# ---- VOC meter (ESP32 + SGP40, github.com/proxyproto66-boop/voc-meter) ----
+def _voc_at(ip):
+    try:
+        j = json.loads(_get(f"http://{ip}/api/voc", 0.8))
+        if "sraw" in j and "index" in j:
+            return {"ip": ip, "name": "VOC meter"}
+    except Exception:
+        pass
+    return None
+
+
+_resolved = {}           # "voc-meter.local" -> (ip, when)
+
+
+def resolve(host):
+    """A .local name -> its IP (cached, looked up in the background so nothing waits on it)."""
+    host = (host or "").strip()
+    if not host or not host.lower().endswith(".local"):
+        return host
+    hit = _resolved.get(host)
+    if hit is None or time.time() - hit[1] > 300:
+        _resolved[host] = (hit[0] if hit else "", time.time())
+
+        def look():
+            try:
+                ip = socket.gethostbyname(host)
+            except OSError:
+                ip = hit[0] if hit else ""
+            if ip:
+                _resolved[host] = (ip, time.time())
+        threading.Thread(target=look, daemon=True).start()
+    return _resolved[host][0] or host
+
+
+def find_voc():
+    found = []
+    try:
+        ip = socket.gethostbyname("voc-meter.local")
+        if _voc_at(ip):
+            found.append({"ip": ip, "name": "voc-meter.local"})
+    except OSError:
+        pass
+    if found:
+        return found
+    nets = set()
+    for ip in ctx.local_ips():
+        try:
+            if ipaddress.ip_address(ip).is_private:
+                nets.add(ipaddress.ip_network(ip + "/24", strict=False))
+        except ValueError:
+            pass
+    hosts = [str(h) for n in nets for h in n.hosts()]
+
+    def probe(h):
+        try:
+            with socket.create_connection((h, 80), 0.3):
+                pass
+        except OSError:
+            return None
+        return _voc_at(h)
+    with ThreadPoolExecutor(64) as ex:
+        return [r for r in ex.map(probe, hosts) if r]
+
+
 def find_printers():
     nets = set()
     for ip in ctx.local_ips():

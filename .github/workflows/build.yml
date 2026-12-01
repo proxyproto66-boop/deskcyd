@@ -29,7 +29,7 @@ jobs:
       - name: Install ESP32 core and libraries
         run: |
           arduino-cli core update-index --additional-urls "$ESP32_URL"
-          arduino-cli core install esp32:esp32 --additional-urls "$ESP32_URL"
+          arduino-cli core install esp32:esp32@3.3.12 --additional-urls "$ESP32_URL"
           arduino-cli lib install ArduinoJson WiFiManager
       - name: Generate fonts and set version
         run: |

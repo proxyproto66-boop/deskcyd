@@ -191,6 +191,7 @@ void ctlSyncAgain() {
 // Timers
 // ================================================================
 int timerBeeps = 0;
+bool airBeeps = false;           // the beeps are an air alert: one long buzz instead of pulses
 uint32_t timerBeepAt = 0;
 uint32_t vTimerEnd = 0;          // a voice timer when there's no Timer tile
 
@@ -215,6 +216,7 @@ void ctlTimers(uint32_t now) {
       t.tLeft = 0;
       timerBeeps = 6;
       timerBeepAt = now;
+      airBeeps = false;
       char m[48];
       snprintf(m, sizeof(m), "%s is done", t.lb);
       showToast(m);
@@ -225,6 +227,7 @@ void ctlTimers(uint32_t now) {
     vTimerEnd = 0;
     timerBeeps = 6;
     timerBeepAt = now;
+    airBeeps = false;
     showToast("Timer done");
   }
   // air quality: warn on any page when it turns red, and again every 15 minutes while it stays red
@@ -240,6 +243,7 @@ void ctlTimers(uint32_t now) {
       showToast(m);
       timerBeeps = 4;
       timerBeepAt = now;
+      airBeeps = true;
       lastActivity = now;                    // wake the screen if it was dimmed
     } else if (a.level < 2) {
       a.alerted = a.level;
@@ -247,6 +251,8 @@ void ctlTimers(uint32_t now) {
   }
   if (timerBeeps > 0 && (int32_t)(now - timerBeepAt) >= 0) {
     sound::tick(max(ui.chirpVol, 45));
+    if (!airBeeps) haptic::play(haptic::PULSE);
+    else if (timerBeeps == 4) haptic::play(haptic::LONG);
     timerBeeps--;
     timerBeepAt = now + (timerBeeps % 2 ? 160 : 520);
   }
@@ -588,6 +594,7 @@ void animateControl(uint32_t now) {
     tch.longDone = true;
     int p = ctl.pressed;
     ctlHoldTile(p);
+    haptic::play(haptic::FIRM);
   }
   // clock in the top bar
   uint32_t m = (uint32_t)((ui.utc + ui.tzoff) / 60);
@@ -1056,6 +1063,7 @@ void ctlNetPrinters() {
       showToast(m);
       timerBeeps = 6;
       timerBeepAt = millis();
+      airBeeps = false;
     }
     ctl.netDirty = true;
     UNLOCK();

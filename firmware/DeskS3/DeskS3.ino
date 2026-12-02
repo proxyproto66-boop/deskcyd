@@ -990,8 +990,10 @@ void redrawUpNext() { drawRegion(TX - 4, UPNEXT_Y - 4, SCR_W - TX + 4, 24); }
 void redrawLeft() { drawRegion(0, TOP_H - 2, TX - 10, SCR_H - TOP_H + 2); }
 void redrawVol() { drawRegion(VOL_X, 64, SCR_W - VOL_X, 240); }
 
-// soft tap sound (volume from Settings)
-void chirp() { sound::tick(ui.chirpVol); }
+// soft tap sound and a light buzz (both set in Settings)
+void chirp() { sound::tick(ui.chirpVol); haptic::play(haptic::TAP); }
+// a press-and-hold: same sound, firmer buzz
+void chirpFirm() { sound::tick(ui.chirpVol); haptic::play(haptic::FIRM); }
 
 #include "ctl_logic.h"
 
@@ -1107,7 +1109,7 @@ void setTerm(bool on) {
 
 void settingsTap(int x, int y) {
   int row = setRowAt(y + ui.setScroll);
-  if (row >= 0 && row != SR_CHIRP && row != SR_DIMMIN) chirp();
+  if (row >= 0 && row != SR_CHIRP && row != SR_HAPTIC && row != SR_DIMMIN) chirp();
   switch (row) {
     case SR_LOCATION: openLocPicker(); return;
     case SR_UNITS: ui.unitC = !ui.unitC; prefs.putBool("unitC", ui.unitC); break;
@@ -1140,7 +1142,7 @@ void settingsTap(int x, int y) {
   drawAll();
 }
 
-// slider rows: tap sound volume (0..100) and dim-after minutes (1..60)
+// slider rows: tap sound volume and vibration strength (0..100), dim-after minutes (1..60)
 void setSlider(int row, int x) {
   int v = (x - SLIDER_X0) * 100 / (SLIDER_X1 - SLIDER_X0);
   v = constrain(v, 0, 100);
@@ -1148,6 +1150,9 @@ void setSlider(int row, int x) {
   if (row == SR_CHIRP) {
     if (v < 4) v = 0;
     if (v != ui.chirpVol) { ui.chirpVol = v; changed = true; }
+  } else if (row == SR_HAPTIC) {
+    if (v < 4) v = 0;
+    if (v != ui.hapVol) { ui.hapVol = v; haptic::strength = v; changed = true; }
   } else if (row == SR_DIMMIN) {
     int m = 1 + (v * 59 + 50) / 100;
     if (m != ui.dimMin) { ui.dimMin = m; changed = true; }
@@ -1272,7 +1277,7 @@ void onTouchDown(int x, int y) {
     }
     // slider rows take sideways drags
     int row = setRowAt(y + ui.setScroll);
-    if (tch.kind == T_SET && (row == SR_CHIRP || row == SR_DIMMIN) && x >= SLIDER_X0 - 24) {
+    if (tch.kind == T_SET && (row == SR_CHIRP || row == SR_HAPTIC || row == SR_DIMMIN) && x >= SLIDER_X0 - 24) {
       tch.kind = T_SLIDER;
       tch.sliderRow = row;
       tch.swipeOk = false;
@@ -1408,7 +1413,7 @@ void onTouchMove(int x, int y) {
     case T_ART: {
       if (tch.longDone) break;
       if (!tch.moved) {
-        if (millis() - tch.t0 > 650) { tch.longDone = true; chirp(); openPlaylistPicker(); }
+        if (millis() - tch.t0 > 650) { tch.longDone = true; chirpFirm(); openPlaylistPicker(); }
         break;
       }
       // the cover turns with the finger; one full turn = 15 seconds of the song
@@ -1560,7 +1565,7 @@ void onTouchUp() {
       break;
     case T_MIC: {
       int n = sound::micStop();
-      if (n < MIC_RATE * 35 / 100) { ui.voice = 0; showToast("Hold the mic while you talk"); }
+      if (n < MIC_RATE * 35 / 100) { ui.voice = 0; haptic::play(haptic::DOUBLE); showToast("Hold the mic while you talk"); }
       else { voiceLen = n; ui.voice = 2; queueCmd("voice"); }
       drawAll();
       break;
@@ -1569,6 +1574,9 @@ void onTouchUp() {
       if (tch.sliderRow == SR_CHIRP) {
         prefs.putInt("chirp", ui.chirpVol);
         chirp();                     // let them hear the new volume
+      } else if (tch.sliderRow == SR_HAPTIC) {
+        prefs.putInt("hap", ui.hapVol);
+        haptic::play(haptic::TAP);   // let them feel the new strength
       } else {
         prefs.putInt("dimm", ui.dimMin);
       }
@@ -2182,6 +2190,8 @@ bool allocText(TextImg &t, int pixels) {
 }
 
 void setup() {
+  pinMode(HAPTIC_PIN, OUTPUT);   // vibration motor off right away (IO46 is also a boot pin)
+  digitalWrite(HAPTIC_PIN, LOW);
   Serial.begin(115200);
   Serial.printf("DeskCYD firmware v%d\n", FW_VERSION);
   pinMode(0, INPUT_PULLUP);   // BOOT button
@@ -2225,6 +2235,8 @@ void setup() {
   ui.autoBri = false;   // no light sensor on this board
   ui.glow = prefs.getBool("glow", true);
   ui.chirpVol = prefs.getInt("chirp", 30);
+  ui.hapVol = constrain(prefs.getInt("hap", 60), 0, 100);
+  haptic::strength = ui.hapVol;
   ui.ringColor = prefs.getInt("ring", 0) % RING_COLORS;
   ui.vizSens = constrain(prefs.getInt("vsens", 1), 0, 2);
   ui.lightMode = constrain(prefs.getInt("lmode", 0), 0, 1);
@@ -2272,6 +2284,7 @@ void setup() {
   if (!i2cBegin()) Serial.println("I2C setup failed");
   if (!touch::begin()) Serial.println("touch setup failed");
   if (!sound::begin()) Serial.println("speaker setup failed (tap sound off)");
+  if (!haptic::begin()) Serial.println("vibration motor setup failed");
   glow::sendGRBW(0, 0, 0, 0);
   i2cScan();          // diagnostics for the serial log
 

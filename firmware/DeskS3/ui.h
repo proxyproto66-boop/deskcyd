@@ -157,6 +157,7 @@ struct UiState {
   bool h24 = false, unitC = false, autoBri = false;
   bool glow = true;        // RGB light takes the album color
   int chirpVol = 30;       // tap sound volume 0..100 (0 = off)
+  int hapVol = 60;         // vibration strength 0..100 (0 = off)
   bool locNear = false;
   char locName[32] = "Worcester";
   float locLat = 42.2626f, locLon = -71.8023f;
@@ -1056,7 +1057,7 @@ static void drawWxIcon(Canvas &c, float cx, float cy, float size, int code, bool
 enum SetRow { SR_LOCATION, SR_UNITS, SR_24H, SR_LANG,
               SR_INVERT, SR_ANIM, SR_FLIP, SR_DIM, SR_DIMMIN, SR_NIGHT, SR_NSTART, SR_NEND, SR_IDLE,
               SR_RING, SR_SENS, SR_UPNEXT, SR_TERM, SR_DB,
-              SR_GLOW, SR_LIGHTC, SR_CHIRP, SR_FIRMWARE, SR_APP, SR_STATUS, SR_WIFI, SR_COUNT,
+              SR_GLOW, SR_LIGHTC, SR_CHIRP, SR_HAPTIC, SR_FIRMWARE, SR_APP, SR_STATUS, SR_WIFI, SR_COUNT,
               SR_ABRI };   // (no light sensor on this board, so no Auto-Brightness row)
 struct SetGroup { const char *title; int first, count; };
 static const SetGroup SET_GROUPS[] = {
@@ -1064,7 +1065,7 @@ static const SetGroup SET_GROUPS[] = {
   {"GENERAL", SR_LANG, 1},
   {"DISPLAY", SR_INVERT, 9},
   {"NOW PLAYING", SR_RING, 5},
-  {"SOUND & LIGHT", SR_GLOW, 3},
+  {"SOUND & LIGHT", SR_GLOW, 4},
   {"ABOUT", SR_FIRMWARE, 4},
 };
 #define SET_NGROUPS 6
@@ -1151,6 +1152,7 @@ static void drawSetRow(Canvas &c, const UiState &s, int row, int y) {
     case SR_GLOW: label = "RGB light"; break;
     case SR_LIGHTC: label = "Light color"; break;
     case SR_CHIRP: label = s.chirpVol ? "Tap sound" : "Tap sound (off)"; break;
+    case SR_HAPTIC: label = s.hapVol ? "Vibration" : "Vibration (off)"; break;
     case SR_DIM: label = "Dim when idle"; break;
     case SR_DIMMIN: sprintf(buf, "Dim after %d min", s.dimMin); label = buf; break;
     case SR_NIGHT: label = "Night dimming"; break;
@@ -1185,6 +1187,7 @@ static void drawSetRow(Canvas &c, const UiState &s, int row, int y) {
       break;
     }
     case SR_CHIRP: drawSlider(c, y, s.chirpVol); break;
+    case SR_HAPTIC: drawSlider(c, y, s.hapVol); break;
     case SR_DIM: drawToggle(c, SET_TOGGLE_X, y + 6, s.dimOn); break;
     case SR_DIMMIN: drawSlider(c, y, (s.dimMin - 1) * 100 / 59); break;
     case SR_NIGHT: drawToggle(c, SET_TOGGLE_X, y + 6, s.nightOn); break;
@@ -1260,7 +1263,7 @@ static uint32_t settingsSig(const UiState &s) {
   uint32_t h = 2166136261u;
   auto mixv = [&](uint32_t v) { h = (h ^ v) * 16777619u; };
   auto mixs = [&](const char *t) { for (; *t; t++) mixv((uint8_t)*t); mixv(0); };
-  mixv(s.h24); mixv(s.unitC); mixv(s.autoBri); mixv(s.glow); mixv(s.chirpVol); mixv(s.locNear);
+  mixv(s.h24); mixv(s.unitC); mixv(s.autoBri); mixv(s.glow); mixv(s.chirpVol); mixv(s.hapVol); mixv(s.locNear);
   mixs(s.locName); mixv(s.fw); mixv(s.fwLatest); mixv(s.appVer); mixv(s.fwReady); mixs(s.ssid);
   mixv(s.invert); mixv(s.anim); mixv(s.flipped); mixv(s.otaProgress); mixv(s.dimOn); mixv(s.dimMin);
   mixv(s.nightOn); mixv(s.nightStart); mixv(s.nightEnd); mixv(s.ringColor); mixv(s.upNextOn);

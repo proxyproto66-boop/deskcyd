@@ -502,6 +502,75 @@ static void tick(int vol) {
 }  // namespace sound
 
 // =====================================================================
+// Vibration motor: a coin-motor module on the expansion port (IN = IO46, powered from its 3.3V)
+// =====================================================================
+#define HAPTIC_PIN 46     // a boot pin too: held low from the very start of setup()
+namespace haptic {
+
+enum { TAP = 1, FIRM, DOUBLE, PULSE, LONG };
+static TaskHandle_t task = nullptr;
+static volatile int strength = 60;        // 0..100 from Settings (0 = off)
+
+// a pattern is a list of steps: level (0 off, 1 = the strength setting, 2 = a full-power kick
+// that gets the little motor spinning right away) and how long it lasts; ms 0 ends it
+struct Step { uint8_t lvl; uint16_t ms; };
+static const Step P_TAP[]    = {{2, 12}, {1, 16}, {0, 0}};
+static const Step P_FIRM[]   = {{2, 15}, {1, 45}, {0, 0}};
+static const Step P_DOUBLE[] = {{2, 12}, {1, 28}, {0, 90}, {2, 12}, {1, 28}, {0, 0}};
+static const Step P_PULSE[]  = {{2, 15}, {1, 110}, {0, 0}};
+static const Step P_LONG[]   = {{2, 15}, {1, 520}, {0, 0}};
+
+static const Step *pattern(uint32_t id) {
+  switch (id) {
+    case TAP: return P_TAP;
+    case FIRM: return P_FIRM;
+    case DOUBLE: return P_DOUBLE;
+    case PULSE: return P_PULSE;
+    case LONG: return P_LONG;
+  }
+  return nullptr;
+}
+
+static void out(int lvl) {
+  int d = 0;
+  if (lvl == 2) d = 255;
+  else if (lvl == 1) d = 90 + strength * 165 / 100;   // below ~35% these motors just stall
+  ledcWrite(HAPTIC_PIN, d);
+}
+
+// runs on its own so a buzz keeps its exact length even while the screen is busy drawing;
+// a new pattern cuts off the one that's playing
+static void hapTask(void *) {
+  uint32_t id = 0;
+  for (;;) {
+    if (!id) xTaskNotifyWait(0, 0xFFFFFFFF, &id, portMAX_DELAY);
+    const Step *p = pattern(id);
+    id = 0;
+    for (; p && p->ms; p++) {
+      out(p->lvl);
+      uint32_t nid = 0;
+      if (xTaskNotifyWait(0, 0xFFFFFFFF, &nid, pdMS_TO_TICKS(p->ms)) == pdTRUE && nid) { id = nid; break; }
+    }
+    out(0);
+  }
+}
+
+static bool begin() {
+  // 20 kHz so the motor doesn't whine
+  if (!ledcAttach(HAPTIC_PIN, 20000, 8)) return false;
+  ledcWrite(HAPTIC_PIN, 0);
+  xTaskCreatePinnedToCore(hapTask, "haptic", 2048, nullptr, 3, &task, 0);
+  return task != nullptr;
+}
+
+static void play(int id) {
+  if (!task || strength <= 0) return;
+  xTaskNotify(task, (uint32_t)id, eSetValueWithOverwrite);
+}
+
+}  // namespace haptic
+
+// =====================================================================
 // RGB light: slowly follows a target color
 // =====================================================================
 namespace glow {

@@ -150,6 +150,25 @@ static void themeIdleDeco(Canvas &c) {
   }
 }
 
+// ---------------- sound library (the sounds themselves are made in board.h, same order) ----------------
+enum { SND_TICK, SND_CLICK, SND_POP, SND_BUBBLE, SND_CHIME, SND_BLEEP, SND_TYPE, SND_DROP, SND_WOOD, SND_CHOMP,
+       SND_SPARKLE, SND_SBLIP, SND_SSTAB, SND_PENCIL, SND_TADA, SND_TWOTONE, SND_RISE, SND_BOOT8, SND_SIREN,
+       SND_SOFTCHIME, SND_SRISE, SND_WIN8, SND_COUNT };
+static const char *const SND_NAMES[SND_COUNT] = {
+  "Tick", "Click", "Pop", "Bubble", "Chime", "Retro bleep", "Typewriter", "Water drop", "Wood block", "Shark chomp",
+  "Sparkle", "Synth blip", "Synth stab", "Pencil", "Ta-da", "Two-tone", "Rise", "8-bit boot", "Siren",
+  "Soft chime", "Synth rise", "8-bit win"};
+enum { SE_TAP, SE_DONE, SE_ALERT, SE_BOOT, SE_COUNT };      // when a sound plays
+// each theme's own set: tap, timer / print done, alert, startup
+static const uint8_t SND_PACK[TH_COUNT][SE_COUNT] = {
+  {SND_TICK, SND_TADA, SND_TWOTONE, SND_RISE},              // Default
+  {SND_BUBBLE, SND_SPARKLE, SND_CHIME, SND_SPARKLE},        // Femboy
+  {SND_BLEEP, SND_WIN8, SND_SIREN, SND_BOOT8},              // CRT
+  {SND_SBLIP, SND_SSTAB, SND_SSTAB, SND_SRISE},             // Synthwave
+  {SND_TYPE, SND_WIN8, SND_SIREN, SND_BOOT8},               // Terminal Amber
+  {SND_PENCIL, SND_SOFTCHIME, SND_CHIME, SND_SOFTCHIME},    // Lo-fi Bedroom
+};
+
 // a slider's filled part: striped like a thigh-high sock in the Femboy theme
 static void themeBar(Canvas &c, int x, int y, int w, int h, uint16_t col) {
   c.fillRoundRect(x, y, w, h, h / 2.0f, col);
@@ -287,6 +306,9 @@ struct UiState {
   bool h24 = false, unitC = false, autoBri = false;
   bool glow = true;        // RGB light takes the album color
   int chirpVol = 30;       // tap sound volume 0..100 (0 = off)
+  int alertVol = 60;       // timers, finished prints, alerts and the startup sound 0..100 (0 = off)
+  int sndPack = 0;         // 0: sounds match the theme, 1: my own picks (snd[])
+  int snd[4] = {SND_TICK, SND_TADA, SND_TWOTONE, SND_RISE};
   int hapVol = 60;         // vibration strength 0..100 (0 = off)
   bool locNear = false;
   char locName[32] = "Worcester";
@@ -382,6 +404,12 @@ struct UiState {
   // startup splash
   float splash = -1;             // -1 off, else 0..1
 };
+
+// which sound plays for an event (SE_TAP...): the theme's set, or my own picks
+static int sndFor(const UiState &s, int ev) {
+  int v = s.sndPack ? s.snd[ev & 3] : SND_PACK[s.theme % TH_COUNT][ev & 3];
+  return v >= 0 && v < SND_COUNT ? v : 0;
+}
 
 static const char *RING_NAMES[] = {"Auto", "White", "Green", "Amber", "Teal", "Purple", "Pink", "Red", "Blue"};
 #define RING_COLORS 9
@@ -1188,7 +1216,9 @@ static void drawWxIcon(Canvas &c, float cx, float cy, float size, int code, bool
 enum SetRow { SR_LOCATION, SR_UNITS, SR_24H, SR_LANG,
               SR_INVERT, SR_ANIM, SR_FLIP, SR_DIM, SR_DIMMIN, SR_NIGHT, SR_NSTART, SR_NEND, SR_IDLE,
               SR_RING, SR_SENS, SR_UPNEXT, SR_TERM, SR_DB,
-              SR_GLOW, SR_LIGHTC, SR_CHIRP, SR_HAPTIC, SR_FIRMWARE, SR_APP, SR_STATUS, SR_WIFI, SR_COUNT,
+              SR_GLOW, SR_LIGHTC, SR_HAPTIC,
+              SR_SNDPACK, SR_CHIRP, SR_TAPSND, SR_DONESND, SR_ALERTSND, SR_BOOTSND, SR_ALERTVOL,
+              SR_FIRMWARE, SR_APP, SR_STATUS, SR_WIFI, SR_COUNT,
               SR_ABRI };   // (no light sensor on this board, so no Auto-Brightness row)
 struct SetGroup { const char *title; int first, count; };
 static const SetGroup SET_GROUPS[] = {
@@ -1196,10 +1226,11 @@ static const SetGroup SET_GROUPS[] = {
   {"GENERAL", SR_LANG, 1},
   {"DISPLAY", SR_INVERT, 9},
   {"NOW PLAYING", SR_RING, 5},
-  {"SOUND & LIGHT", SR_GLOW, 4},
+  {"RGB LIGHT", SR_GLOW, 3},
+  {"SOUNDS", SR_SNDPACK, 7},
   {"ABOUT", SR_FIRMWARE, 4},
 };
-#define SET_NGROUPS 6
+#define SET_NGROUPS 7
 #define STEP_MINUS_CX 300   // night start / end: [-] time [+]
 #define STEP_PLUS_CX 438
 
@@ -1282,7 +1313,13 @@ static void drawSetRow(Canvas &c, const UiState &s, int row, int y) {
     case SR_WIFI: label = "Wi-Fi"; break;
     case SR_GLOW: label = "RGB light"; break;
     case SR_LIGHTC: label = "Light color"; break;
-    case SR_CHIRP: label = s.chirpVol ? "Tap sound" : "Tap sound (off)"; break;
+    case SR_CHIRP: label = s.chirpVol ? "Tap volume" : "Tap volume (off)"; break;
+    case SR_ALERTVOL: label = s.alertVol ? "Alert volume" : "Alert volume (off)"; break;
+    case SR_SNDPACK: label = "Sound set"; break;
+    case SR_TAPSND: label = "Tap"; break;
+    case SR_DONESND: label = "Timer & print done"; break;
+    case SR_ALERTSND: label = "Alerts"; break;
+    case SR_BOOTSND: label = "Startup"; break;
     case SR_HAPTIC: label = s.hapVol ? "Vibration" : "Vibration (off)"; break;
     case SR_DIM: label = "Dim when idle"; break;
     case SR_DIMMIN: sprintf(buf, "Dim after %d min", s.dimMin); label = buf; break;
@@ -1318,6 +1355,17 @@ static void drawSetRow(Canvas &c, const UiState &s, int row, int y) {
       break;
     }
     case SR_CHIRP: drawSlider(c, y, s.chirpVol); break;
+    case SR_ALERTVOL: drawSlider(c, y, s.alertVol); break;
+    case SR_SNDPACK: {
+      c.textRight(428, ty, s.sndPack ? "My picks" : "Match theme", F_BODY, C_APPLE_GREY2);
+      drawChevron(c, 446, y + SET_ROW_H / 2, false, rgb(99, 99, 102));
+      break;
+    }
+    case SR_TAPSND: case SR_DONESND: case SR_ALERTSND: case SR_BOOTSND: {
+      c.textRight(428, ty, SND_NAMES[sndFor(s, row - SR_TAPSND)], F_BODY, C_APPLE_GREY2);
+      drawChevron(c, 446, y + SET_ROW_H / 2, false, rgb(99, 99, 102));
+      break;
+    }
     case SR_HAPTIC: drawSlider(c, y, s.hapVol); break;
     case SR_DIM: drawToggle(c, SET_TOGGLE_X, y + 6, s.dimOn); break;
     case SR_DIMMIN: drawSlider(c, y, (s.dimMin - 1) * 100 / 59); break;
@@ -1398,7 +1446,7 @@ static uint32_t settingsSig(const UiState &s) {
   uint32_t h = 2166136261u;
   auto mixv = [&](uint32_t v) { h = (h ^ v) * 16777619u; };
   auto mixs = [&](const char *t) { for (; *t; t++) mixv((uint8_t)*t); mixv(0); };
-  mixv(s.h24); mixv(s.unitC); mixv(s.autoBri); mixv(s.glow); mixv(s.chirpVol); mixv(s.hapVol); mixv(s.locNear);
+  mixv(s.h24); mixv(s.unitC); mixv(s.autoBri); mixv(s.glow); mixv(s.chirpVol); mixv(s.hapVol); mixv(s.alertVol); mixv(s.sndPack); mixv(s.snd[0]); mixv(s.snd[1]); mixv(s.snd[2]); mixv(s.snd[3]); mixv(s.locNear);
   mixs(s.locName); mixv(s.fw); mixv(s.fwLatest); mixv(s.appVer); mixv(s.fwReady); mixs(s.ssid);
   mixv(s.invert); mixv(s.anim); mixv(s.flipped); mixv(s.otaProgress); mixv(s.dimOn); mixv(s.dimMin);
   mixv(s.nightOn); mixv(s.nightStart); mixv(s.nightEnd); mixv(s.ringColor); mixv(s.upNextOn);

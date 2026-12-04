@@ -294,7 +294,80 @@ void termFilter(Canvas &c) {
   }
 }
 
+// ---- melting screen: when the PC runs hot the picture shimmers, then drips down ----
+float meltK = 0;                   // 0 cool .. 1 fully melted (follows the heat slowly)
+float meltPhase = 0;
+uint8_t meltLen[SCR_W];            // how far each column drips
+uint32_t pcsAt = 0;                // when the PC's numbers last arrived
+void meltInit() {
+  for (int x = 0; x < SCR_W; x++) {
+    float v = 0.30f + 0.16f * sinf(x * 0.031f) + 0.10f * sinf(x * 0.083f + 1.3f);
+    for (int c = 14; c < SCR_W; c += 31) {              // drips every so often, some longer than others
+      float d = (x - c) / 6.0f;
+      v += (0.35f + 0.3f * ((c * 37) % 11) / 10.0f) * expf(-d * d);
+    }
+    meltLen[x] = (uint8_t)constrain((int)(v * 190), 0, 255);
+  }
+}
+// draws the whole screen melted (returns false when it isn't melting)
+bool meltDraw() {
+  if (meltK < 0.02f || !pageA || !pageB || ui.splash >= 0 || ui.otaProgress >= 0) return false;
+  static uint32_t lastMelt = 0;                 // whole frames only: at most about 16 a second
+  if (millis() - lastMelt < 60) return true;
+  lastMelt = millis();
+  pageCv.attach(pageA, SCR_W * SCR_H);
+  pageCv.setArea(0, 0, SCR_W, SCR_H);
+  renderScreen(pageCv, ui);
+  if (ui.term) termFilter(pageCv);
+  float shimmer = fminf(1, meltK * 3) * 2.5f;           // heat haze first...
+  float drip = fmaxf(0, meltK - 0.25f) / 0.75f;          // ...then it runs
+  for (int y = 0; y < SCR_H; y++) {
+    int sx = (int)lroundf(sinf(y * 0.13f + meltPhase) * shimmer);
+    uint16_t *o = pageB + y * SCR_W;
+    for (int x = 0; x < SCR_W; x++) {
+      int xx = x + sx;
+      xx = xx < 0 ? 0 : xx >= SCR_W ? SCR_W - 1 : xx;
+      int sy = y - (int)(drip * meltLen[x] * 0.42f);
+      o[x] = pageA[(sy < 0 ? 0 : sy) * SCR_W + xx];
+    }
+  }
+  // how hot, in the corner
+  char t[24];
+  if (pcs.gtemp >= 0 && (pcs.ctemp < 0 || pcs.gtemp - 75 >= pcs.ctemp - 85)) snprintf(t, sizeof(t), "GPU %d", pcs.gtemp);
+  else snprintf(t, sizeof(t), "CPU %d", pcs.ctemp);
+  pageCv.attach(pageB, SCR_W * SCR_H);
+  pageCv.setArea(0, 0, SCR_W, SCR_H);
+  int tw = textDegWidth(pageCv, t, F_SMALL) + 10;
+  pageCv.fillRoundRect(SCR_W - tw - 22, SCR_H - 34, tw + 12, 26, 13, rgb(200, 40, 20), 220);
+  textDeg(pageCv, SCR_W - tw - 14, SCR_H - 31, t, F_SMALL, C_WHITE);
+  lcd::push(pageB, SCR_W, 0, 0, SCR_W, SCR_H);
+  if (shadow) memcpy(shadow, pageB, (size_t)SCR_W * SCR_H * 2);
+  return true;
+}
+
+void drawAll();
+void meltTick(uint32_t now, float dt) {
+  float heat = 0;
+  if (ui.meltOn && now - pcsAt < 15000) {
+    if (pcs.gtemp >= 0) heat = fmaxf(heat, (pcs.gtemp - 75) / 13.0f);
+    if (pcs.ctemp >= 0) heat = fmaxf(heat, (pcs.ctemp - 85) / 12.0f);
+  }
+  heat = constrain(heat, 0.0f, 1.0f);
+  bool was = meltK >= 0.02f;
+  meltK += (heat - meltK) * fminf(1, dt * (heat > meltK ? 0.08f : 0.3f));   // melts slowly, sets faster
+  if (heat == 0 && meltK < 0.02f) meltK = 0;
+  static uint32_t lastFrame = 0;
+  if (meltK >= 0.02f && now - lastFrame >= 70) {        // keep it moving while it's melting
+    lastFrame = now;
+    meltPhase += 0.35f;
+    drawAll();
+  } else if (was && meltK < 0.02f) {
+    drawAll();                                          // back to normal
+  }
+}
+
 void drawRegion(int x, int y, int w, int h) {
+  if (meltDraw()) return;
   if (x < 0) { w += x; x = 0; }
   if (y < 0) { h += y; y = 0; }
   if (x + w > SCR_W) w = SCR_W - x;
@@ -667,6 +740,8 @@ void pollPC() {
     int c = doc["pc"][0] | -1, g = doc["pc"][1] | -1, r = doc["pc"][2] | -1, t = doc["pc"][3] | -1;
     if (c != pcs.cpu || g != pcs.gpu || r != pcs.ramPct) ctl.netDirty = true;
     pcs.cpu = c; pcs.gpu = g; pcs.ramPct = r; pcs.gtemp = t;
+    pcs.ctemp = doc["pc"][4] | pcs.ctemp;
+    pcsAt = millis();
   }
   if (now > likeOverrideUntil) {
     int liked = doc["liked"] | -1;
@@ -1218,6 +1293,7 @@ void settingsTap(int x, int y) {
     case SR_UPNEXT: ui.upNextOn = !ui.upNextOn; prefs.putBool("upnx", ui.upNextOn); break;
     case SR_TERM: setTheme(ui.theme + 1); showToast(THEME_NAMES[ui.theme]); break;
     case SR_DB: ui.dbOn = !ui.dbOn; prefs.putBool("dbm", ui.dbOn); break;
+    case SR_MELT: ui.meltOn = !ui.meltOn; prefs.putBool("melt", ui.meltOn); break;
     case SR_IDLE:                                     // Off -> Clock -> Face -> Off
       if (!ui.idleOn) { ui.idleOn = true; ui.faceOn = false; }
       else if (!ui.faceOn) ui.faceOn = true;
@@ -2116,6 +2192,7 @@ void animate() {
   govService(now);          // Govee lights (Control center)
   ctlTimers(now);
   schTick(now);             // light schedules
+  meltTick(now, adt);       // melting screen when the PC is hot
   if (ui.plOpen || ui.locOpen || ui.otaProgress >= 0) return;
 
   autoSwitch(now);
@@ -2355,6 +2432,8 @@ void setup() {
   ui.lightMode = constrain(prefs.getInt("lmode", 0), 0, 1);
   ui.idleOn = prefs.getBool("idle", false);
   ui.faceOn = prefs.getBool("face", true);
+  ui.meltOn = prefs.getBool("melt", true);
+  meltInit();
   ui.dbOn = prefs.getBool("dbm", true);
   {   // the last tiles from the PC, so lights, timers and printers work even before the PC answers
     size_t n = prefs.getBytesLength("tiles");

@@ -227,6 +227,8 @@ int main() {
 
   s.page = 2; strcpy(s.ssid, "HomeWiFi"); s.appVer = 19;
   renderScreen(c, s); save(c, "settings.ppm");
+  s.setScroll = setRowY(SR_SNDPACK) - 90;
+  renderScreen(c, s); save(c, "settings-sounds.ppm");
   s.setScroll = setMaxScroll();
   renderScreen(c, s); save(c, "settings-bottom.ppm");
 

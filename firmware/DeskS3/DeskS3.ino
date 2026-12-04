@@ -1001,7 +1001,55 @@ void chirp() { sound::play(sndFor(ui, SE_TAP), ui.chirpVol); haptic::play(haptic
 // a press-and-hold: same sound, firmer buzz
 void chirpFirm() { sound::play(sndFor(ui, SE_TAP), ui.chirpVol); haptic::play(haptic::FIRM); }
 
+int faceEvt = 0;                 // something the face reacts to for a while (FM_HAPPY: print done, FM_SHOCK: failed)
+uint32_t faceEvtAt = 0;
+
 #include "ctl_logic.h"
+
+// ---- the living face: a mood from what's going on, plus blinks, glances and breathing ----
+static int faceMoodNow(uint32_t now) {
+  for (int i = 0; i < nair; i++)
+    if (airLive(air[i]) && air[i].level >= 2) return FM_SQUINT;          // bad air: grumpy, coughing
+  if (faceEvt && now - faceEvtAt < 10 * 60000UL) return faceEvt;         // proud / shocked about a print
+  if (ui.timeValid) {
+    int h = (int)(((ui.utc + ui.tzoff) / 3600) % 24);
+    if (h >= 23 || h < 6) return FM_SLEEPY;                               // late: dozing
+  }
+  return FM_NEUTRAL;
+}
+
+void faceTick(uint32_t now) {
+  static uint32_t nextBlink = 0, blinkAt = 0, nextLook = 0, coughAt = 0, last = 0;
+  static float tx = 0, ty = 0;
+  float dt = last ? (now - last) / 1000.0f : 0;
+  last = now;
+  ui.faceMood = faceMoodNow(now);
+  if (!nextBlink) nextBlink = now + 2000;
+  if ((int32_t)(now - nextBlink) >= 0 && ui.faceMood != FM_SLEEPY) {
+    blinkAt = now;
+    nextBlink = now + 2500 + esp_random() % 4000;
+  }
+  float bt = (now - blinkAt) / 170.0f;
+  ui.faceBlink = blinkAt && bt < 1 ? sinf(bt * PI) : 0;
+  if ((int32_t)(now - nextLook) >= 0) {                                   // glance somewhere new
+    nextLook = now + 1200 + esp_random() % 3000;
+    tx = ((int)(esp_random() % 200) - 100) / 100.0f;
+    ty = ((int)(esp_random() % 120) - 60) / 100.0f;
+    if (esp_random() % 3 == 0) tx = ty = 0;
+  }
+  if (ui.faceMood == FM_SLEEPY) { tx = 0; ty = 0.4f; }
+  float k = fminf(1, dt * 8);
+  ui.faceLX += (tx - ui.faceLX) * k;
+  ui.faceLY += (ty - ui.faceLY) * k;
+  ui.faceBreath = 0.5f + 0.5f * sinf(now / 1000.0f * (ui.faceMood == FM_SLEEPY ? 1.3f : 2.0f));
+  if (ui.faceMood == FM_SQUINT) {
+    if (now - coughAt > 4000) coughAt = now;
+    float ct = (now - coughAt) / 400.0f;
+    ui.faceShake = ct < 1 ? sinf(ct * 6 * PI) * 5 * (1 - ct) : 0;
+  } else {
+    ui.faceShake = 0;
+  }
+}
 
 // ---------- location picker ----------
 void locRequest(int level) {
@@ -1170,7 +1218,14 @@ void settingsTap(int x, int y) {
     case SR_UPNEXT: ui.upNextOn = !ui.upNextOn; prefs.putBool("upnx", ui.upNextOn); break;
     case SR_TERM: setTheme(ui.theme + 1); showToast(THEME_NAMES[ui.theme]); break;
     case SR_DB: ui.dbOn = !ui.dbOn; prefs.putBool("dbm", ui.dbOn); break;
-    case SR_IDLE: ui.idleOn = !ui.idleOn; prefs.putBool("idle", ui.idleOn); lastMusicAt = millis(); break;
+    case SR_IDLE:                                     // Off -> Clock -> Face -> Off
+      if (!ui.idleOn) { ui.idleOn = true; ui.faceOn = false; }
+      else if (!ui.faceOn) ui.faceOn = true;
+      else ui.idleOn = false;
+      prefs.putBool("idle", ui.idleOn);
+      prefs.putBool("face", ui.faceOn);
+      lastMusicAt = millis();
+      break;
     case SR_SENS: ui.vizSens = (ui.vizSens + 1) % 3; prefs.putInt("vsens", ui.vizSens); break;
     case SR_FIRMWARE:
       if (updateAvailable(ui) && ui.otaProgress < 0) { queueCmd("ota"); return; }
@@ -2115,7 +2170,13 @@ void animate() {
       if (now - lastIdleDraw >= 16 || ui.idleP == target) { lastIdleDraw = now; drawAll(); }
     } else if (ui.idleP >= 1) {
       uint32_t m = (uint32_t)((ui.utc + ui.tzoff) / 60);
+      static uint32_t lastFace = 0;
       if (m != lastIdleMin) { lastIdleMin = m; drawAll(); }
+      else if (ui.faceOn && now - lastFace >= 40) {    // the face moves at about 25 frames a second
+        lastFace = now;
+        faceTick(now);
+        drawRegion(FACE_RX, FACE_RY, FACE_RW, FACE_RH);
+      }
     }
   }
 
@@ -2293,6 +2354,7 @@ void setup() {
   ui.vizSens = constrain(prefs.getInt("vsens", 1), 0, 2);
   ui.lightMode = constrain(prefs.getInt("lmode", 0), 0, 1);
   ui.idleOn = prefs.getBool("idle", false);
+  ui.faceOn = prefs.getBool("face", true);
   ui.dbOn = prefs.getBool("dbm", true);
   {   // the last tiles from the PC, so lights, timers and printers work even before the PC answers
     size_t n = prefs.getBytesLength("tiles");

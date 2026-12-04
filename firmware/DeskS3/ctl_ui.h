@@ -537,12 +537,12 @@ static void drawCtlTile(Canvas &c, const UiState &s, int i, int x, int y, int w,
 
 // ---------------- top bar: clock, page dots, weather ----------------
 static void drawCtlTop(Canvas &c, const UiState &s) {
-  c.fillRect(0, 0, SCR_W, TOP_H + 4, C_BLACK);
+  c.fillRect(0, 0, SCR_W, TOP_H + 4, C_BG);
   int n = NUM_PAGES, gap = 16;
   int x0 = SCR_W / 2 - (n - 1) * gap / 2;
   for (int i = 0; i < n; i++) {
     bool on = i == s.page;
-    c.fillCircle(x0 + i * gap, 16, on ? 4.3f : 3.5f, on ? C_WHITE : mix565(C_BLACK, C_WHITE, 90));
+    c.fillCircle(x0 + i * gap, 16, on ? 4.3f : 3.5f, on ? C_WHITE : mix565(C_BG, C_WHITE, 90));
   }
   if (s.timeValid) {
     int64_t lt = s.utc + s.tzoff;
@@ -557,7 +557,7 @@ static void drawCtlTop(Canvas &c, const UiState &s) {
     for (int i = 0; i < nair; i++) if (airLive(air[i]) && air[i].level > worst) worst = air[i].level;
     if (worst >= 0) c.fillCircle(14 + tw + 12, 17, 5, airColor(worst));
   }
-  drawMicBtn(c, s, C_BLACK);
+  drawMicBtn(c, s, C_BG);
   if (updateAvailable(s)) {
     c.fillRoundRect(SCR_W - 12 - PILL_W, 5, PILL_W, PILL_H, PILL_H / 2.0f, C_APPLE_BLUE);
     c.textCentered(SCR_W - 12 - PILL_W / 2, 8, "Update", F_SMALL, C_WHITE);
@@ -591,14 +591,14 @@ static void drawCtlTop(Canvas &c, const UiState &s) {
 #define EB_SW_DXS 50
 
 static void drawPill(Canvas &c, int x, int y, int w, int h, const char *label, bool on, uint16_t onCol) {
-  c.fillRoundRect(x, y, w, h, h / 2.0f, on ? onCol : rgb(44, 44, 46));
+  c.fillRoundRect(x, y, w, h, h / 2.0f, on ? onCol : C_TOGGLE_OFF);
   c.textCentered(x + w / 2, y + h / 2 - F_BODYB.lineH / 2, label, F_BODYB, on ? rgb(16, 16, 18) : C_WHITE);
 }
 
 static void drawSlider(Canvas &c, int x0, int x1, int y, int val, uint16_t col) {
   c.fillRoundRect(x0, y - 4, x1 - x0, 8, 4, rgb(58, 58, 60));
   int kx = x0 + (x1 - x0) * val / 100;
-  c.fillRoundRect(x0, y - 4, (kx - x0 > 8 ? kx - x0 : 8), 8, 4, col);
+  themeBar(c, x0, y - 4, (kx - x0 > 8 ? kx - x0 : 8), 8, col);
   c.fillCircle(kx, y, 13, C_WHITE);
 }
 
@@ -609,7 +609,7 @@ static void drawSwatch(Canvas &c, float x, float y, float r, int i, bool sel) {
 }
 
 static void renderLightsPanel(Canvas &c, const UiState &s) {
-  c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK);
+  themeBg(c);
   c.text(20, 22, "Lights", F_TITLE, C_WHITE);
   char n[24];
   if (ctl.nb == 0) strcpy(n, "No bulbs found yet");
@@ -644,7 +644,7 @@ static int swatchOf(uint32_t v) {
 }
 
 static void renderEachBulb(Canvas &c, const UiState &s) {
-  c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK);
+  themeBg(c);
   c.text(20, 22, "Each bulb", F_TITLE, C_WHITE);
   drawPill(c, 262, 20, 140, 40, "Sync again", ctl.sync, C_SPOTIFY_GREEN);
   drawCloseButton(c);
@@ -687,7 +687,7 @@ static const RkBtn RK_BTNS[] = {
 #define RK_APPS_Y 272
 
 static void renderRoku(Canvas &c, const UiState &s) {
-  c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK);
+  themeBg(c);
   drawCloseButton(c);
   if (!rkLoaded || nrk == 0) {
     c.text(20, 22, "Roku", F_TITLE, C_WHITE);
@@ -745,7 +745,7 @@ static void renderRoku(Canvas &c, const UiState &s) {
 // ---------------- printer panel ----------------
 #define PP_BTN_Y 248
 static void renderPrinter(Canvas &c, const UiState &s) {
-  c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK);
+  themeBg(c);
   drawCloseButton(c);
   if (ctl.pslot < 0 || ctl.pslot >= nprn) return;
   const PrintSt &p = prn[ctl.pslot];
@@ -841,7 +841,7 @@ static void gauge(Canvas &c, int cx, int cy, int pct, const char *label, const c
 }
 
 static void renderPcStats(Canvas &c, const UiState &s) {
-  c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK);
+  themeBg(c);
   drawCloseButton(c);
   c.text(20, 20, "PC", F_TITLE, C_WHITE);
   if (pcs.gname[0]) c.text(20 + c.textWidth("PC", F_TITLE) + 12, 30, pcs.gname, F_SMALL, C_APPLE_GREY2);
@@ -877,7 +877,7 @@ static void renderPcStats(Canvas &c, const UiState &s) {
 // ---------------- air quality panel ----------------
 #define AP_BTN_Y 266
 static void renderAir(Canvas &c, const UiState &s) {
-  c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK);
+  themeBg(c);
   drawCloseButton(c);
   if (ctl.aslot < 0 || ctl.aslot >= nair) return;
   const AirSt &a = air[ctl.aslot];
@@ -960,7 +960,7 @@ static void renderControl(Canvas &c, const UiState &s) {
   if (ctl.panel == 5) { renderPcStats(c, s); drawToast(c, s); return; }
   if (ctl.panel == 6) { renderAir(c, s); drawToast(c, s); return; }
   uint32_t now = millis();
-  c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK);
+  themeBg(c);
   if (!ctl.loaded || ctl.n == 0) {
     c.fillRoundRect(SCR_W / 2 - 30, 92, 60, 60, 18, C_APPLE_CARD);
     c.line(SCR_W / 2 - 12, 122, SCR_W / 2 + 12, 122, 3.2f, C_APPLE_GREY2);

@@ -445,7 +445,8 @@ def run_action(a, top=False):
     typ = a.get("type")
     label = a.get("label") or ""
     if typ == "filament":
-        ui.call(lambda: _FilamentWindow(None))
+        import webapp
+        webapp.open_window("filament")
         return True, "Filament list opened on the PC"
     if typ == "open":
         path = (a.get("path") or "").strip()
@@ -943,7 +944,8 @@ ui = _Ui()
 
 
 def open_setup():
-    ui.call(lambda: _SetupWindow())
+    import webapp
+    webapp.open_window()
 
 
 # =====================================================================

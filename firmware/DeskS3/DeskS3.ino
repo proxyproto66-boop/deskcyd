@@ -116,6 +116,7 @@ void ctlNetHold(const char *id);
 void ctlNetPrinterCmd(int slot, const char *act);
 void ctlNetPrinters();
 void ctlNetAir();
+void ctlNetRadar();
 void ctlNetAirCmd(int slot, const char *act);
 void netVoice();
 int voiceLen = 0;                // samples to send
@@ -1017,6 +1018,7 @@ void netTask(void *) {
     listenForBeacon();
     ctlNetPrinters();          // 3D printers (each one is asked every few seconds; works without the PC)
     ctlNetAir();               // VOC meter (same: asked directly)
+    ctlNetRadar();             // network radar (a spare ESP32)
     if (!haveServer) { vTaskDelay(pdMS_TO_TICKS(50)); continue; }
     if (serviceCmds()) lastPoll = millis() - 250;
     ctlNetPairPoll();

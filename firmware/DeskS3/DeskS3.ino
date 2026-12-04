@@ -2015,6 +2015,7 @@ void animate() {
   }
   govService(now);          // Govee lights (Control center)
   ctlTimers(now);
+  schTick(now);             // light schedules
   if (ui.plOpen || ui.locOpen || ui.otaProgress >= 0) return;
 
   autoSwitch(now);
@@ -2258,6 +2259,7 @@ void setup() {
   }
   prefs.getString("tok", ctl.tok, sizeof(ctl.tok));
   ctl.follow = prefs.getBool("lfol", false);
+  schPaused = prefs.getBool("schp", false);
   ctl.gBri = constrain(prefs.getInt("lbri", 80), 1, 100);
   ctl.gSw = constrain(prefs.getInt("lsw", 0), 0, 7);
   ui.upNextOn = prefs.getBool("upnx", true);

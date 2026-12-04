@@ -258,11 +258,17 @@ void showToast(const char *msg) {   // call with mtx held
 // darker edges and rounded screen corners.
 uint16_t termRamp[64];
 uint8_t vigX[SCR_W], vigY[SCR_H];
-void termInit() {
+void termInit(bool amber = false) {
   for (int i = 0; i < 64; i++) {
     float f = i / 63.0f;
-    float r = 3 + (93 - 3) * f, g = 17 + (255 - 17) * f, b = 10 + (150 - 10) * f;
-    if (f > 0.8f) { float k = (f - 0.8f) / 0.2f; r += (200 - r) * k * 0.6f; b += (210 - b) * k * 0.6f; }
+    float r, g, b;
+    if (amber) {                       // Terminal Amber: old orange phosphor
+      r = 18 + (255 - 18) * f; g = 8 + (168 - 8) * f; b = 0;
+      if (f > 0.8f) { float k = (f - 0.8f) / 0.2f; g += (220 - g) * k * 0.6f; b += (150 - b) * k * 0.6f; }
+    } else {
+      r = 3 + (93 - 3) * f; g = 17 + (255 - 17) * f; b = 10 + (150 - 10) * f;
+      if (f > 0.8f) { float k = (f - 0.8f) / 0.2f; r += (200 - r) * k * 0.6f; b += (210 - b) * k * 0.6f; }
+    }
     termRamp[i] = rgb((uint8_t)r, (uint8_t)g, (uint8_t)b);
   }
   for (int x = 0; x < SCR_W; x++) { float v = fabsf(x - SCR_W / 2.0f) / (SCR_W / 2.0f); vigX[x] = (uint8_t)(255 * (1 - 0.5f * v * v * v * v)); }
@@ -1107,6 +1113,18 @@ void setTerm(bool on) {
   if (on) startTermPower();
 }
 
+// Themes: colours and backgrounds; CRT and Terminal Amber are the old-monitor filter in green / orange
+void setTheme(int t) {
+  t = ((t % TH_COUNT) + TH_COUNT) % TH_COUNT;
+  ui.theme = t;
+  prefs.putInt("theme", t);
+  themeColors(t);
+  termInit(t == TH_AMBER);
+  bool term = t == TH_CRT || t == TH_AMBER;
+  if (term != ui.term) setTerm(term);
+  else if (term) startTermPower();
+}
+
 void settingsTap(int x, int y) {
   int row = setRowAt(y + ui.setScroll);
   if (row >= 0 && row != SR_CHIRP && row != SR_HAPTIC && row != SR_DIMMIN) chirp();
@@ -1130,7 +1148,7 @@ void settingsTap(int x, int y) {
     }
     case SR_RING: ui.ringColor = (ui.ringColor + 1) % RING_COLORS; prefs.putInt("ring", ui.ringColor); break;
     case SR_UPNEXT: ui.upNextOn = !ui.upNextOn; prefs.putBool("upnx", ui.upNextOn); break;
-    case SR_TERM: setTerm(!ui.term); break;
+    case SR_TERM: setTheme(ui.theme + 1); showToast(THEME_NAMES[ui.theme]); break;
     case SR_DB: ui.dbOn = !ui.dbOn; prefs.putBool("dbm", ui.dbOn); break;
     case SR_IDLE: ui.idleOn = !ui.idleOn; prefs.putBool("idle", ui.idleOn); lastMusicAt = millis(); break;
     case SR_SENS: ui.vizSens = (ui.vizSens + 1) % 3; prefs.putInt("vsens", ui.vizSens); break;
@@ -2264,6 +2282,10 @@ void setup() {
   ctl.gSw = constrain(prefs.getInt("lsw", 0), 0, 7);
   ui.upNextOn = prefs.getBool("upnx", true);
   ui.term = prefs.getBool("term", false);
+  ui.theme = constrain(prefs.getInt("theme", ui.term ? TH_CRT : TH_DEFAULT), 0, TH_COUNT - 1);
+  themeColors(ui.theme);
+  termInit(ui.theme == TH_AMBER);
+  ui.term = ui.theme == TH_CRT || ui.theme == TH_AMBER;
   ui.dimOn = prefs.getBool("dim", true);
   ui.dimMin = constrain(prefs.getInt("dimm", 10), 1, 60);
   ui.nightOn = prefs.getBool("night", false);

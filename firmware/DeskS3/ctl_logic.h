@@ -1219,7 +1219,10 @@ void ctlNetPrinters() {
     needEst = P.file[0] && strcmp(P.estFile, P.file) != 0 && (P.st == PS_PRINTING || P.st == PS_PAUSED);
     strcpy(file, P.file);
     bool finished = oldSt == PS_PRINTING && P.st == PS_DONE;
+    if (oldSt == PS_PRINTING && (P.st == PS_ERROR || P.st == PS_CANCELLED)) { faceEvt = FM_SHOCK; faceEvtAt = millis(); }
     if (finished) {
+      faceEvt = FM_HAPPY;
+      faceEvtAt = millis();
       const char *name = "Print";
       for (int i = 0; i < ctl.n; i++) if (strcmp(ctl.t[i].id, P.id) == 0) name = ctl.t[i].lb;
       char m[48];

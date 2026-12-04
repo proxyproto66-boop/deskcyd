@@ -354,6 +354,13 @@ struct UiState {
   float db = -60;                // music loudness, dB (0 = loudest possible)
   int lightMode = 0;             // RGB light: 0 album colour, 1 same as the ring
   int theme = 0;                 // TH_DEFAULT, TH_FEMBOY, ... (CRT and Terminal Amber also set term)
+  // the living face (idle screen): mood and animation, worked out in the main loop
+  bool faceOn = true;            // idle screen shows the face (else the big clock)
+  int faceMood = 0;              // FM_...
+  float faceLX = 0, faceLY = 0;  // where it looks, -1..1
+  float faceBlink = 0;           // 0 open .. 1 shut
+  float faceShake = 0;           // cough wobble, pixels
+  float faceBreath = 0;          // slow 0..1 swell
   int fps = 0;                   // last measured frame rate (Settings > About)
   bool idleOn = false;           // idle clock setting
   float idleP = 0;               // 0 Now Playing .. 1 idle clock
@@ -1330,7 +1337,7 @@ static void drawSetRow(Canvas &c, const UiState &s, int row, int y) {
     case SR_UPNEXT: label = "Up Next"; break;
     case SR_TERM: label = "Theme"; break;
     case SR_DB: label = "Decibel meter"; break;
-    case SR_IDLE: label = "Idle clock"; break;
+    case SR_IDLE: label = "Idle screen"; break;
     case SR_SENS: label = "Visualizer feel"; break;
     case SR_STATUS: label = "Visualizer"; break;
   }
@@ -1398,7 +1405,11 @@ static void drawSetRow(Canvas &c, const UiState &s, int row, int y) {
       break;
     }
     case SR_DB: drawToggle(c, SET_TOGGLE_X, y + 6, s.dbOn); break;
-    case SR_IDLE: drawToggle(c, SET_TOGGLE_X, y + 6, s.idleOn); break;
+    case SR_IDLE: {
+      c.textRight(428, ty, !s.idleOn ? "Off" : s.faceOn ? "Face" : "Clock", F_BODY, C_APPLE_GREY2);
+      drawChevron(c, 446, y + SET_ROW_H / 2, false, rgb(99, 99, 102));
+      break;
+    }
     case SR_SENS: {
       static const char *SN[] = {"Calm", "Normal", "Wild"};
       c.textRight(428, ty, SN[s.vizSens % 3], F_BODY, C_APPLE_GREY2);
@@ -1450,7 +1461,7 @@ static uint32_t settingsSig(const UiState &s) {
   mixs(s.locName); mixv(s.fw); mixv(s.fwLatest); mixv(s.appVer); mixv(s.fwReady); mixs(s.ssid);
   mixv(s.invert); mixv(s.anim); mixv(s.flipped); mixv(s.otaProgress); mixv(s.dimOn); mixv(s.dimMin);
   mixv(s.nightOn); mixv(s.nightStart); mixv(s.nightEnd); mixv(s.ringColor); mixv(s.upNextOn);
-  mixv(s.term); mixv(s.theme); mixv(C_BG); mixv(s.dbOn); mixv(s.idleOn); mixv(s.vizSens); mixv(s.lightMode); mixv(ringColorOf(s));
+  mixv(s.term); mixv(s.faceOn); mixv(s.theme); mixv(C_BG); mixv(s.dbOn); mixv(s.idleOn); mixv(s.vizSens); mixv(s.lightMode); mixv(ringColorOf(s));
   return h;
 }
 
@@ -1662,15 +1673,117 @@ static void drawIdleClock(Canvas &c, const UiState &s, uint8_t a) {
 
 #include "ctl_ui.h"
 
+// ---------------- the living face (idle screen) ----------------
+enum { FM_NEUTRAL, FM_HAPPY, FM_SLEEPY, FM_SQUINT, FM_SHOCK };
+#define FACE_CX (SCR_W / 2)
+#define FACE_CY 132
+#define FACE_RX 96            // area it's drawn in (for quick redraws)
+#define FACE_RY 26
+#define FACE_RW 288
+#define FACE_RH 196
+
+static uint16_t bgAt(int y) { return mix565(C_BG, C_BG2, (uint8_t)((y < 0 ? 0 : y >= SCR_H ? SCR_H - 1 : y) * 255 / (SCR_H - 1))); }
+
+static uint16_t faceColor(const UiState &s) {
+  switch (s.theme) {
+    case TH_FEMBOY: return rgb(255, 150, 206);
+    case TH_SYNTH: return rgb(0, 230, 255);
+    case TH_LOFI: return rgb(255, 196, 130);
+    case TH_CRT: case TH_AMBER: return C_WHITE;
+    default: return rgb(110, 224, 255);
+  }
+}
+
+static void drawEye(Canvas &c, const UiState &s, float cx, float cy, float w, float h, bool left, uint16_t col) {
+  int x = (int)(cx - w / 2), y = (int)(cy - h / 2);
+  float r = fminf(w, h) * 0.34f;
+  c.fillRoundRect(x - 10, y - 10, (int)w + 20, (int)h + 20, r + 10, col, 14);  // soft glow
+  c.fillRoundRect(x - 5, y - 5, (int)w + 10, (int)h + 10, r + 5, col, 22);
+  c.fillRoundRect(x, y, (int)w, (int)h, r, col);
+  if (s.theme == TH_SYNTH && w > 16 && h > 16)                                // neon: just the outline
+    c.fillRoundRect(x + 5, y + 5, (int)w - 10, (int)h - 10, fmaxf(2, r - 5), bgAt((int)cy));
+  switch (s.faceMood) {
+    case FM_HAPPY:                         // ^ ^ : the bottom of the eye is hidden by a curve
+      c.fillCircle(cx, cy + h * 0.62f, w * 0.66f, bgAt((int)(cy + h * 0.6f)));
+      break;
+    case FM_SQUINT: {                      // grumpy: the top slants down towards the nose
+      float in = left ? cx + w / 2 + 2 : cx - w / 2 - 2, out = left ? cx - w / 2 - 2 : cx + w / 2 + 2;
+      c.fillTri(out, cy - h / 2 - 3, in, cy - h / 2 - 3, in, cy + h * 0.1f, bgAt((int)(cy - h / 2)));
+      break;
+    }
+    default: break;
+  }
+}
+
+static void drawFace(Canvas &c, const UiState &s, uint32_t now) {
+  uint16_t col = faceColor(s);
+  float dx = s.faceLX * 16 + s.faceShake, dy = s.faceLY * 10;
+  float w = 66, h = 88;
+  switch (s.faceMood) {
+    case FM_SLEEPY: h = 12 + 6 * s.faceBreath; dy = 14; break;
+    case FM_SQUINT: h = 40; break;
+    case FM_SHOCK: w = 58; h = 104; break;
+    case FM_HAPPY: h = 80; break;
+    default: h = 88 + 4 * s.faceBreath; break;
+  }
+  h = fmaxf(8, h * (1 - s.faceBlink));
+  float gap = 64;
+  float cy = FACE_CY + dy;
+  if (s.theme == TH_FEMBOY) {             // a little shark fin on top
+    uint16_t fin = mix565(bgAt(FACE_CY - 70), col, 190);
+    c.fillTri(FACE_CX + dx - 22, FACE_CY - 40, FACE_CX + dx + 20, FACE_CY - 40, FACE_CX + dx + 10, FACE_CY - 82, fin);
+  }
+  drawEye(c, s, FACE_CX - gap + dx, cy, w, h, true, col);
+  drawEye(c, s, FACE_CX + gap + dx, cy, w, h, false, col);
+  float my = FACE_CY + 66 + dy * 0.6f;
+  if (s.faceMood == FM_HAPPY) {           // smile
+    for (int i = 0; i < 8; i++) {
+      float a0 = 0.35f + i * 0.30f, a1 = a0 + 0.30f;
+      c.line(FACE_CX + dx + cosf(a0) * 24, my - 14 + sinf(a0) * 16, FACE_CX + dx + cosf(a1) * 24, my - 14 + sinf(a1) * 16,
+             3.6f, col);
+      if (a1 > 2.8f) break;
+    }
+  } else if (s.faceMood == FM_SHOCK) {
+    c.ring(FACE_CX + dx, my, 9, 3.2f, col);
+  } else if (s.faceMood == FM_SQUINT && s.faceShake != 0) {     // cough puffs
+    for (int i = 0; i < 3; i++) c.fillCircle(FACE_CX + dx + 30 + i * 12, my - 4 - i * 6, 4 + i * 2, rgb(150, 150, 150), 120);
+  } else if (s.faceMood == FM_SLEEPY) {
+    float t = (now % 3000) / 3000.0f;
+    c.text((int)(FACE_CX + gap + 44), (int)(FACE_CY - 20 - t * 30), "z", F_BODY, mix565(bgAt(FACE_CY), col, (uint8_t)(255 * (1 - t))));
+  }
+}
+
+// the idle screen with the face: small clock and weather underneath
+static void renderIdleFace(Canvas &c, const UiState &s, uint32_t now) {
+  themeBg(c);
+  drawTopStrip(c, s, C_BG, true);
+  drawFace(c, s, now);
+  if (!s.timeValid) return;
+  time_t tt = (time_t)(s.utc + s.tzoff);
+  struct tm tmv;
+  gmtime_r(&tt, &tmv);
+  char t[8], ap[4], line[24], tmp[8] = "";
+  fmtClock(s, tmv.tm_hour, tmv.tm_min, t, ap);
+  snprintf(line, sizeof(line), "%s%s%s", t, ap[0] ? " " : "", ap);
+  if (s.wx.valid) snprintf(tmp, sizeof(tmp), "%d", tempOut(s, s.wx.t));
+  int lw = c.textWidth(line, F_BODY), tw = tmp[0] ? 26 + textDegWidth(c, tmp, F_BODY) : 0;
+  int x = SCR_W / 2 - (lw + tw) / 2;
+  c.text(x, 262, line, F_BODY, C_APPLE_GREY2);
+  if (tmp[0]) textDeg(c, x + lw + 26, 262, tmp, F_BODY, C_APPLE_GREY2);
+}
+
 // Draw one page (used for page slides).
 static void renderPage(Canvas &c, const UiState &s, int page) {
   if (page == 0) {
     if (s.status[0]) renderStatus(c, s);
     else if (s.idleP >= 1) {
-      themeBg(c);
-      themeIdleDeco(c);
-      drawTopStrip(c, s, C_BG, true);
-      drawIdleClock(c, s, 255);
+      if (s.faceOn) renderIdleFace(c, s, millis());
+      else {
+        themeBg(c);
+        themeIdleDeco(c);
+        drawTopStrip(c, s, C_BG, true);
+        drawIdleClock(c, s, 255);
+      }
     } else {
       renderNowPlaying(c, s);
       if (s.idleP > 0) {
@@ -1680,10 +1793,13 @@ static void renderPage(Canvas &c, const UiState &s, int page) {
     }
   } else if (page == 1) {
     if (s.idleP >= 1 && !ctl.panel) {
-      themeBg(c);
-      themeIdleDeco(c);
-      drawTopStrip(c, s, C_BG, true);
-      drawIdleClock(c, s, 255);
+      if (s.faceOn) renderIdleFace(c, s, millis());
+      else {
+        themeBg(c);
+        themeIdleDeco(c);
+        drawTopStrip(c, s, C_BG, true);
+        drawIdleClock(c, s, 255);
+      }
     } else {
       renderControl(c, s);
       if (s.idleP > 0 && !ctl.panel) {

@@ -153,6 +153,28 @@ int main() {
     }
     themeColors(TH_DEFAULT); s.theme = TH_DEFAULT;
   }
+  // the living face: each mood, then the theme looks
+  {
+    bool tv = s.timeValid; s.timeValid = true; s.utc = 1764800000; s.idleP = 1; s.page = 1; ctl.panel = 0;
+    s.faceOn = true;
+    const char *MN[] = {"neutral", "happy", "sleepy", "squint", "shock"};
+    char fn[64];
+    for (int m = 0; m < 5; m++) {
+      s.faceMood = m; s.faceShake = m == FM_SQUINT ? 3 : 0;
+      renderScreen(c, s); snprintf(fn, sizeof(fn), "face-%s.ppm", MN[m]); save(c, fn);
+    }
+    s.faceMood = FM_NEUTRAL; s.faceShake = 0; s.faceLX = 0.6f; s.faceBlink = 0.5f;
+    renderScreen(c, s); save(c, "face-look-blink.ppm");
+    s.faceLX = 0; s.faceBlink = 0;
+    const int TH[] = {TH_FEMBOY, TH_SYNTH, TH_LOFI};
+    const char *TN[] = {"femboy", "synthwave", "lofi"};
+    for (int k = 0; k < 3; k++) {
+      themeColors(TH[k]); s.theme = TH[k];
+      renderScreen(c, s); snprintf(fn, sizeof(fn), "face-theme-%s.ppm", TN[k]); save(c, fn);
+    }
+    themeColors(TH_DEFAULT); s.theme = TH_DEFAULT;
+    s.idleP = 0; s.timeValid = tv; s.faceOn = false;
+  }
   // hub tiles and panels: printer, Roku, PC stats
   {
     CtlTile &t = ctl.t[9];

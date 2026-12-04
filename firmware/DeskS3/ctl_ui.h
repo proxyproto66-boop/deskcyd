@@ -30,6 +30,11 @@ struct CtlTile {
   bool w, on, bz, cf;     // wide, lit, busy, ask before running
   int min;                // timer minutes
   char ip[32];            // printer / VOC meter address
+  // printer: the spool loaded on it (from the PC's filament list)
+  char fs[22];            // "PLA Black" ("" = none)
+  int16_t fg;             // grams left
+  uint16_t fc;            // its colour
+  bool fw;                // not enough left for the print that's running
   // timer state (kept on the screen)
   bool tRun;
   uint32_t tEnd;
@@ -811,6 +816,21 @@ static void renderPrinter(Canvas &c, const UiState &s) {
     c.textCentered(X + 70, PP_BTN_Y + 24 - F_BODYB.lineH / 2, p.st == PS_PAUSED ? "Resume" : "Pause", F_BODYB, C_WHITE);
     c.fillRoundRect(X + 160, PP_BTN_Y, 140, 48, 24, rgb(120, 34, 34));
     c.textCentered(X + 230, PP_BTN_Y + 24 - F_BODYB.lineH / 2, "Cancel", F_BODYB, C_WHITE);
+  }
+  // the spool on it (from the filament list on the PC)
+  for (int i = 0; i < ctl.n; i++) {
+    const CtlTile &t = ctl.t[i];
+    if (strcmp(t.id, p.id) != 0 || !t.fs[0]) continue;
+    c.fillCircle(28, 210, 7, t.fc);
+    c.ring(28, 210, 7.5f, 1.2f, rgb(120, 120, 124));
+    c.textFit(42, 201, t.fs, F_SUB, C_WHITE, 108);
+    char g[24];
+    snprintf(g, sizeof(g), "%d g left", t.fg < 0 ? 0 : t.fg);
+    c.text(20, 224, g, F_SUB, t.fg < 100 ? rgb(255, 160, 80) : C_APPLE_GREY2);
+    if (t.fw) {
+      c.text(20, 246, "Not enough", F_SUB, rgb(255, 110, 100));
+      c.text(20, 266, "for this print", F_SUB, rgb(255, 110, 100));
+    }
   }
   if (p.msg[0]) c.text(20, 300, p.msg, F_SUB, rgb(255, 120, 110));
   if (ctl.cancelAsk) {

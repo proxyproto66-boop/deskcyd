@@ -1540,7 +1540,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send(404, b"no art", "text/plain")
         elif p == "/api/tiles":
-            self._json({"v": control.version(), "tiles": control.payload()})
+            self._json({"v": control.version(), "tiles": control.payload(), "sch": control.sched_payload()})
         elif p == "/api/tile":
             if not control.token_ok(q.get("tok", [""])[0]):
                 self._json({"ok": False, "pair": True, "toast": "Pair with your PC first"}, 401)

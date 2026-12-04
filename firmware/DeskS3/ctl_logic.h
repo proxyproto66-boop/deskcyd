@@ -825,6 +825,10 @@ bool ctlApplyTiles(const String &body, const char *ver, bool save) {
     t.cf = (o["cf"] | 0) != 0;
     t.min = o["min"] | 25;
     strncpy(t.ip, o["ip"] | "", sizeof(t.ip) - 1);
+    strncpy(t.fs, o["fs"] | "", sizeof(t.fs) - 1);
+    t.fg = (int16_t)(o["fg"] | 0);
+    t.fc = o["fc"] | 0x8410;
+    t.fw = (o["fw"] | 0) != 0;
     n++;
   }
   // light schedules: [{"n":name,"e":on,"d":days,"s":[[ref,t,act,bri,sw,off],...]}]
@@ -854,11 +858,19 @@ bool ctlApplyTiles(const String &body, const char *ver, bool save) {
   memcpy(sch, schTmp, sizeof(Sched) * ns);
   nsch = ns;
   schRedo = true;
-  // keep running timers (matched by tile id)
+  // keep running timers (matched by tile id); warn once when a spool won't last the print
   for (int i = 0; i < n; i++)
     for (int j = 0; j < ctl.n; j++)
       if (strcmp(tilesTmp[i].id, ctl.t[j].id) == 0) {
         tilesTmp[i].tRun = ctl.t[j].tRun; tilesTmp[i].tEnd = ctl.t[j].tEnd; tilesTmp[i].tLeft = ctl.t[j].tLeft;
+        if (tilesTmp[i].fw && !ctl.t[j].fw && save) {
+          char m[56];
+          snprintf(m, sizeof(m), "%s: not enough filament for this print", tilesTmp[i].lb);
+          showToast(m);
+          timerBeeps = 2;
+          timerBeepAt = millis();
+          airBeeps = true;
+        }
       }
   bool same = n == ctl.n;
   for (int i = 0; same && i < n; i++)

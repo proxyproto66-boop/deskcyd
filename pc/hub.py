@@ -581,6 +581,48 @@ def resolve(host):
     return _resolved[host][0] or host
 
 
+# ---- names for the network radar: MAC address -> a friendly name, from this PC's ARP table ----
+_lan = {"at": 0, "names": {}, "busy": False}
+
+
+def _lan_refresh(known):
+    try:
+        out = subprocess.run(["arp", "-a"], capture_output=True, text=True, timeout=8,
+                             creationflags=0x08000000 if os.name == "nt" else 0).stdout
+    except Exception:
+        out = ""
+    names = {}
+    for line in out.splitlines():
+        p = line.split()
+        if len(p) < 2 or p[0].count(".") != 3:
+            continue
+        ip, mac = p[0], p[1].replace("-", "").replace(":", "").lower()
+        if len(mac) != 12 or mac in ("ffffffffffff",) or int(mac[0:2], 16) & 1:
+            continue
+        name = known.get(ip)
+        if not name:
+            try:
+                socket.setdefaulttimeout(1.5)
+                name = socket.gethostbyaddr(ip)[0].split(".")[0]
+            except Exception:
+                name = ""
+            finally:
+                socket.setdefaulttimeout(None)
+        if name and name != ip:
+            names[mac] = name
+    _lan["names"] = names
+    _lan["at"] = time.time()
+    _lan["busy"] = False
+
+
+def lan_names(known=None):
+    """[(mac, name)] for devices on the network (refreshed in the background every few minutes)."""
+    if time.time() - _lan["at"] > 180 and not _lan["busy"]:
+        _lan["busy"] = True
+        threading.Thread(target=_lan_refresh, args=(dict(known or {}),), daemon=True).start()
+    return sorted(_lan["names"].items())
+
+
 def find_voc():
     found = []
     try:

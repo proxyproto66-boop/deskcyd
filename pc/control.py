@@ -215,7 +215,111 @@ def has_type(typ):
 
 def version():
     hub.stats.mini = has_type("pcstats")
-    return hashlib.md5(json.dumps(payload(), sort_keys=True).encode()).hexdigest()[:8]
+    both = {"tiles": payload(), "sch": sched_payload()}
+    return hashlib.md5(json.dumps(both, sort_keys=True).encode()).hexdigest()[:8]
+
+
+# =====================================================================
+# Light schedules (the screen runs them, so they keep working with this PC off)
+# =====================================================================
+# same order as the colour dots on the screen
+SWATCHES = ["Warm white", "Cool white", "Red", "Orange", "Yellow", "Green", "Blue", "Purple"]
+DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+
+def schedules():
+    with _cfg_lock:
+        return [json.loads(json.dumps(x)) for x in _cfg.get("schedules", [])]
+
+
+def set_schedules(lst):
+    with _cfg_lock:
+        _cfg["schedules"] = lst
+    save()
+
+
+def parse_time(text):
+    """'6:30', '6:30 am', '5:40PM', '17:40', '7' -> minutes after midnight, or None."""
+    t = (text or "").strip().lower().replace(".", "").replace(" ", "")
+    ampm = None
+    for suf in ("am", "pm", "a", "p"):
+        if t.endswith(suf):
+            ampm, t = suf[0], t[: -len(suf)]
+            break
+    try:
+        if ":" in t:
+            h, m = t.split(":", 1)
+            h, m = int(h), int(m)
+        else:
+            h, m = int(t), 0
+    except ValueError:
+        return None
+    if not (0 <= m < 60):
+        return None
+    if ampm:
+        if not (1 <= h <= 12):
+            return None
+        h = h % 12 + (12 if ampm == "p" else 0)
+    if not (0 <= h < 24):
+        return None
+    return h * 60 + m
+
+
+def fmt_time(mins):
+    h, m = divmod(int(mins) % 1440, 60)
+    return f"{(h % 12) or 12}:{m:02d} {'AM' if h < 12 else 'PM'}"
+
+
+def step_text(st):
+    when = st.get("when", "time")
+    if when == "time":
+        w = fmt_time(st.get("min", 0))
+    else:
+        off = int(st.get("offset", 0) or 0)
+        name = "sunrise" if when == "sunrise" else "sunset"
+        w = name.capitalize() if off == 0 else f"{abs(off)} min {'before' if off < 0 else 'after'} {name}"
+    if st.get("act") == "off":
+        return f"{w}:  turn off"
+    extra = []
+    if st.get("bri"):
+        extra.append(f"{st['bri']}%")
+    if st.get("color") in SWATCHES:
+        extra.append(st["color"].lower())
+    if st.get("auto_off"):
+        extra.append(f"off after {st['auto_off']} min")
+    return f"{w}:  turn on" + (f" ({', '.join(extra)})" if extra else "")
+
+
+def days_text(days):
+    days = sorted(set(days))
+    if len(days) == 7:
+        return "Every day"
+    if days == [1, 2, 3, 4, 5]:
+        return "Weekdays"
+    if days == [0, 6]:
+        return "Weekends"
+    return ", ".join(DAY_NAMES[d] for d in days) or "Never"
+
+
+def sched_payload():
+    out = []
+    for sc in schedules()[:8]:
+        steps = []
+        for st in (sc.get("steps") or [])[:10]:
+            when = st.get("when", "time")
+            ref = {"time": 0, "sunrise": 1, "sunset": 2}.get(when, 0)
+            t = int(st.get("min", 0) or 0) if ref == 0 else max(-600, min(600, int(st.get("offset", 0) or 0)))
+            on = st.get("act") != "off"
+            bri = int(st.get("bri") or 0) if on else 0
+            sw = SWATCHES.index(st["color"]) if on and st.get("color") in SWATCHES else -1
+            off = int(st.get("auto_off") or 0) if on else 0
+            steps.append([ref, t, 1 if on else 0, max(1, min(100, bri)) if bri else -1, sw, max(0, min(1440, off))])
+        days = 0
+        for d in sc.get("days", list(range(7))):
+            days |= 1 << (int(d) % 7)
+        out.append({"n": ctx.ascii_fold(sc.get("name") or "Schedule")[:23] if ctx else (sc.get("name") or "")[:23],
+                    "e": 1 if sc.get("on", True) else 0, "d": days, "s": steps})
+    return out
 
 
 # =====================================================================
@@ -854,6 +958,7 @@ class _SetupWindow:
                          ("Move up", lambda: self.move(-1)), ("Move down", lambda: self.move(1)),
                          ("Test", self.test)):
             ttk.Button(btns, text=text, command=fn, width=12).pack(pady=3)
+        ttk.Button(btns, text="Light schedules...", command=lambda: _SchedWindow(self.win), width=16).pack(pady=(18, 3))
         foot = tk.Frame(w)
         foot.pack(fill="x", padx=12, pady=10)
         tk.Label(foot, text="Changes show up on the screen within a second.", fg="#666").pack(side="left")
@@ -1486,6 +1591,314 @@ class _StepDialog:
 
     def focus_set(self):
         return self.win.focus_set()
+
+
+# =====================================================================
+# Light schedules window
+# =====================================================================
+class _SchedWindow:
+    def __init__(self, parent):
+        import tkinter as tk
+        from tkinter import ttk
+        self.tk, self.ttk = tk, ttk
+        w = self.win = tk.Toplevel(parent)
+        w.title("DeskCYD - Light schedules")
+        w.geometry("600x380")
+        w.minsize(480, 300)
+        tk.Label(w, text="The screen turns your Govee lights on and off at these times, even with this PC off. "
+                         "A step sets the lights (on or off); it never toggles them. On the screen's Lights "
+                         "panel, tap the line at the bottom to pause or resume all schedules.",
+                 anchor="w", justify="left", wraplength=570).pack(fill="x", padx=12, pady=(12, 6))
+        body = tk.Frame(w)
+        body.pack(fill="both", expand=True, padx=12)
+        self.lst = tk.Listbox(body, activestyle="none", font=("Segoe UI", 10))
+        self.lst.pack(side="left", fill="both", expand=True)
+        self.lst.bind("<Double-Button-1>", lambda e: self.edit())
+        btns = tk.Frame(body)
+        btns.pack(side="left", fill="y", padx=(10, 0))
+        for text, fn in (("Add...", self.add), ("Edit...", self.edit), ("On / off", self.toggle),
+                         ("Remove", self.remove)):
+            ttk.Button(btns, text=text, command=fn, width=12).pack(pady=3)
+        foot = tk.Frame(w)
+        foot.pack(fill="x", padx=12, pady=10)
+        tk.Label(foot, text="Up to 8 schedules, 10 steps each.", fg="#666").pack(side="left")
+        ttk.Button(foot, text="Close", command=w.destroy).pack(side="right")
+        self.reload()
+        w.lift()
+        w.focus_force()
+
+    def reload(self, sel=None):
+        self.items = schedules()
+        self.lst.delete(0, "end")
+        for sc in self.items:
+            state = "" if sc.get("on", True) else "  (off)"
+            n = len(sc.get("steps") or [])
+            self.lst.insert("end", f"  {sc.get('name') or 'Schedule'}  -  {days_text(sc.get('days', range(7)))}, "
+                                   f"{n} step{'' if n == 1 else 's'}{state}")
+        if sel is not None and 0 <= sel < len(self.items):
+            self.lst.selection_set(sel)
+            self.lst.see(sel)
+
+    def _sel(self):
+        s = self.lst.curselection()
+        return s[0] if s else None
+
+    def add(self):
+        if len(self.items) >= 8:
+            from tkinter import messagebox
+            messagebox.showinfo("Light schedules", "The screen holds up to 8 schedules.", parent=self.win)
+            return
+        _SchedDialog(self, None)
+
+    def edit(self):
+        i = self._sel()
+        if i is not None:
+            _SchedDialog(self, i)
+
+    def toggle(self):
+        i = self._sel()
+        if i is None:
+            return
+        lst = self.items[:]
+        lst[i]["on"] = not lst[i].get("on", True)
+        set_schedules(lst)
+        self.reload(i)
+
+    def remove(self):
+        i = self._sel()
+        if i is None:
+            return
+        from tkinter import messagebox
+        if messagebox.askyesno("Remove schedule", f"Remove \"{self.items[i].get('name') or 'Schedule'}\"?", parent=self.win):
+            lst = self.items[:i] + self.items[i + 1:]
+            set_schedules(lst)
+            self.reload(min(i, len(lst) - 1))
+
+    def saved(self, sc, index):
+        lst = self.items[:]
+        if index is None:
+            lst.append(sc)
+            index = len(lst) - 1
+        else:
+            lst[index] = sc
+        set_schedules(lst)
+        self.reload(index)
+
+
+class _SchedDialog:
+    def __init__(self, owner, index):
+        import tkinter as tk
+        from tkinter import ttk
+        self.tk, self.ttk, self.owner, self.index = tk, ttk, owner, index
+        sc = owner.items[index] if index is not None else {
+            "name": "Lights", "on": True, "days": list(range(7)),
+            "steps": [{"when": "time", "min": 390, "act": "on"}, {"when": "time", "min": 450, "act": "off"},
+                      {"when": "time", "min": 1050, "act": "on"}]}
+        self.steps = [dict(x) for x in sc.get("steps") or []]
+        w = self.win = tk.Toplevel(owner.win)
+        w.title("Edit schedule" if index is not None else "New schedule")
+        w.transient(owner.win)
+        w.grab_set()
+        w.geometry("560x470")
+        w.minsize(480, 420)
+        row = tk.Frame(w)
+        row.pack(fill="x", padx=14, pady=(12, 4))
+        tk.Label(row, text="Name", width=10, anchor="w").pack(side="left")
+        self.name = tk.StringVar(value=sc.get("name") or "Lights")
+        ttk.Entry(row, textvariable=self.name, width=30).pack(side="left")
+        self.on = tk.BooleanVar(value=sc.get("on", True))
+        ttk.Checkbutton(row, text="On", variable=self.on).pack(side="left", padx=12)
+        row = tk.Frame(w)
+        row.pack(fill="x", padx=14, pady=4)
+        tk.Label(row, text="Days", width=10, anchor="w").pack(side="left")
+        days = set(sc.get("days", range(7)))
+        self.day_vars = []
+        for d, nm in enumerate(DAY_NAMES):
+            v = tk.BooleanVar(value=d in days)
+            self.day_vars.append(v)
+            ttk.Checkbutton(row, text=nm, variable=v).pack(side="left")
+        tk.Label(w, text="Steps (in time order on the screen):", anchor="w").pack(fill="x", padx=14, pady=(10, 2))
+        body = tk.Frame(w)
+        body.pack(fill="both", expand=True, padx=14)
+        self.step_list = tk.Listbox(body, activestyle="none", font=("Segoe UI", 10), height=8)
+        self.step_list.pack(side="left", fill="both", expand=True)
+        self.step_list.bind("<Double-Button-1>", lambda e: self.edit_step())
+        b = tk.Frame(body)
+        b.pack(side="left", fill="y", padx=(10, 0))
+        for text, fn in (("Add step...", self.add_step), ("Edit step...", self.edit_step), ("Remove", self.del_step)):
+            ttk.Button(b, text=text, command=fn, width=12).pack(pady=3)
+        tk.Label(w, text="Tip: you don't need an \"off\" step for the night if you turn the lights off yourself; "
+                         "the next \"on\" step still turns them on.", fg="#666", wraplength=520,
+                 justify="left").pack(fill="x", padx=14, pady=(6, 0))
+        bot = tk.Frame(w)
+        bot.pack(fill="x", padx=14, pady=12)
+        ttk.Button(bot, text="Save", command=self.save).pack(side="right")
+        ttk.Button(bot, text="Cancel", command=w.destroy).pack(side="right", padx=6)
+        self.show_steps()
+
+    def _sort_key(self, st):
+        if st.get("when", "time") == "time":
+            return int(st.get("min", 0))
+        # rough guesses so sun steps sort sensibly: sunrise ~6:30, sunset ~18:00
+        return (390 if st["when"] == "sunrise" else 1080) + int(st.get("offset", 0) or 0)
+
+    def show_steps(self, sel=None):
+        self.steps.sort(key=self._sort_key)
+        self.step_list.delete(0, "end")
+        for st in self.steps:
+            self.step_list.insert("end", "  " + step_text(st))
+        if sel is not None and sel in self.steps:
+            i = self.steps.index(sel)
+            self.step_list.selection_set(i)
+            self.step_list.see(i)
+
+    def add_step(self):
+        if len(self.steps) >= 10:
+            from tkinter import messagebox
+            messagebox.showinfo("Steps", "A schedule holds up to 10 steps.", parent=self.win)
+            return
+        _SchedStepDialog(self, None)
+
+    def edit_step(self):
+        s = self.step_list.curselection()
+        if s:
+            _SchedStepDialog(self, s[0])
+
+    def del_step(self):
+        s = self.step_list.curselection()
+        if s:
+            del self.steps[s[0]]
+            self.show_steps()
+
+    def step_saved(self, st, index):
+        if index is None:
+            self.steps.append(st)
+        else:
+            self.steps[index] = st
+        self.show_steps(st)
+
+    def save(self):
+        from tkinter import messagebox
+        days = [d for d, v in enumerate(self.day_vars) if v.get()]
+        if not days:
+            messagebox.showwarning("Schedule", "Pick at least one day.", parent=self.win)
+            return
+        if not self.steps:
+            messagebox.showwarning("Schedule", "Add at least one step.", parent=self.win)
+            return
+        sc = {"name": self.name.get().strip() or "Lights", "on": bool(self.on.get()), "days": days,
+              "steps": self.steps}
+        self.win.destroy()
+        self.owner.saved(sc, self.index)
+
+
+class _SchedStepDialog:
+    WHEN = {"At a time": "time", "Sunrise": "sunrise", "Sunset": "sunset"}
+
+    def __init__(self, owner, index):
+        import tkinter as tk
+        from tkinter import ttk
+        self.tk, self.ttk, self.owner, self.index = tk, ttk, owner, index
+        st = owner.steps[index] if index is not None else {"when": "time", "min": 1050, "act": "on"}
+        w = self.win = tk.Toplevel(owner.win)
+        w.title("Step")
+        w.transient(owner.win)
+        w.grab_set()
+        w.resizable(False, False)
+
+        def row(text):
+            f = tk.Frame(w)
+            f.pack(fill="x", padx=14, pady=4)
+            tk.Label(f, text=text, width=16, anchor="w").pack(side="left")
+            return f
+        f = row("When")
+        names = {v: k for k, v in self.WHEN.items()}
+        self.when = tk.StringVar(value=names.get(st.get("when", "time"), "At a time"))
+        cb = ttk.Combobox(f, textvariable=self.when, values=list(self.WHEN), state="readonly", width=12)
+        cb.pack(side="left")
+        cb.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        self.time = tk.StringVar(value=fmt_time(st.get("min", 1050)))
+        self.time_e = ttk.Entry(f, textvariable=self.time, width=10)
+        self.offset = tk.StringVar(value=str(int(st.get("offset", 0) or 0)))
+        self.off_f = tk.Frame(f)
+        ttk.Spinbox(self.off_f, from_=-300, to=300, increment=5, textvariable=self.offset, width=6).pack(side="left")
+        tk.Label(self.off_f, text="min (- before, + after)").pack(side="left", padx=4)
+        f = row("Lights")
+        self.act = tk.StringVar(value="Turn off" if st.get("act") == "off" else "Turn on")
+        cb2 = ttk.Combobox(f, textvariable=self.act, values=["Turn on", "Turn off"], state="readonly", width=12)
+        cb2.pack(side="left")
+        cb2.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        self.on_box = tk.Frame(w)
+        f = tk.Frame(self.on_box)
+        f.pack(fill="x", pady=4)
+        tk.Label(f, text="Brightness", width=16, anchor="w").pack(side="left")
+        self.bri = tk.StringVar(value=str(st.get("bri") or ""))
+        ttk.Spinbox(f, from_=1, to=100, increment=5, textvariable=self.bri, width=6).pack(side="left")
+        tk.Label(f, text="%  (blank = leave it)").pack(side="left", padx=4)
+        f = tk.Frame(self.on_box)
+        f.pack(fill="x", pady=4)
+        tk.Label(f, text="Colour", width=16, anchor="w").pack(side="left")
+        self.color = tk.StringVar(value=st.get("color") if st.get("color") in SWATCHES else "Leave it")
+        ttk.Combobox(f, textvariable=self.color, values=["Leave it"] + SWATCHES, state="readonly",
+                     width=14).pack(side="left")
+        f = tk.Frame(self.on_box)
+        f.pack(fill="x", pady=4)
+        tk.Label(f, text="Turn off again after", width=16, anchor="w").pack(side="left")
+        self.auto = tk.StringVar(value=str(st.get("auto_off") or ""))
+        ttk.Spinbox(f, from_=0, to=1440, increment=15, textvariable=self.auto, width=6).pack(side="left")
+        tk.Label(f, text="min  (blank = stay on)").pack(side="left", padx=4)
+        self.bot = tk.Frame(w)
+        ttk.Button(self.bot, text="OK", command=self.ok).pack(side="right")
+        ttk.Button(self.bot, text="Cancel", command=w.destroy).pack(side="right", padx=6)
+        self.refresh()
+
+    def refresh(self):
+        if self.WHEN[self.when.get()] == "time":
+            self.off_f.pack_forget()
+            self.time_e.pack(side="left", padx=6)
+        else:
+            self.time_e.pack_forget()
+            self.off_f.pack(side="left", padx=6)
+        self.bot.pack_forget()
+        if self.act.get() == "Turn on":
+            self.on_box.pack(fill="x", padx=14)
+        else:
+            self.on_box.pack_forget()
+        self.bot.pack(fill="x", padx=14, pady=12)
+
+    @staticmethod
+    def _num(text, lo, hi):
+        text = (text or "").strip()
+        if not text:
+            return None
+        try:
+            return max(lo, min(hi, int(float(text))))
+        except ValueError:
+            return None
+
+    def ok(self):
+        from tkinter import messagebox
+        when = self.WHEN[self.when.get()]
+        st = {"when": when, "act": "off" if self.act.get() == "Turn off" else "on"}
+        if when == "time":
+            m = parse_time(self.time.get())
+            if m is None:
+                messagebox.showwarning("Step", "Type a time like 6:30 AM or 17:40.", parent=self.win)
+                return
+            st["min"] = m
+        else:
+            st["offset"] = self._num(self.offset.get(), -300, 300) or 0
+        if st["act"] == "on":
+            b = self._num(self.bri.get(), 1, 100)
+            if b:
+                st["bri"] = b
+            if self.color.get() in SWATCHES:
+                st["color"] = self.color.get()
+            a = self._num(self.auto.get(), 0, 1440)
+            if a:
+                st["auto_off"] = a
+        self.win.destroy()
+        self.owner.step_saved(st, self.index)
 
 
 # =====================================================================

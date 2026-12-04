@@ -72,6 +72,7 @@ class Stats:
         self.data = {}
         self.want_until = 0          # the full panel is open on the screen until then
         self.mini = False            # a stats tile exists: keep the small numbers fresh
+        self.temps = True            # the screen's "melt when hot" needs the GPU / CPU temperatures
         self._nv = None
         self._net = None
         self._temp_at = 0
@@ -112,7 +113,7 @@ class Stats:
         """Motherboard thermal zone (needs admin; not every PC reports one)."""
         if not is_admin():
             return None
-        if time.time() - self._temp_at < 10:
+        if time.time() - self._temp_at < (10 if self.mini or time.time() < self.want_until else 30):
             return self._temp
         self._temp_at = time.time()
         try:
@@ -166,7 +167,7 @@ class Stats:
             return
         while True:
             busy = time.time() < self.want_until
-            if busy or self.mini:
+            if busy or self.mini or self.temps:
                 try:
                     self.sample()
                 except Exception as e:
@@ -176,7 +177,7 @@ class Stats:
     def mini_values(self):
         d = self.data
         return [d.get("cpu", -1), d.get("gpu", -1), int(100 * d.get("ram", 0) / max(0.1, d.get("ramt", 1))),
-                d.get("gtemp", -1)]
+                d.get("gtemp", -1), d.get("ctemp", -1)]
 
 
 stats = Stats()

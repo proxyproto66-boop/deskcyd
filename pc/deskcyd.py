@@ -1915,6 +1915,7 @@ def main():
         pystray.MenuItem(status_text, None, enabled=False),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Control center...", lambda icon, item: control.open_setup()),
+        pystray.MenuItem("Filament...", lambda icon, item: control.ui.call(lambda: control._FilamentWindow(None))),
         pystray.MenuItem("Kasa account...", kasa_click),
         pystray.MenuItem(spotify_label, spotify_menu),
         pystray.MenuItem(app_update_label, app_update_click),

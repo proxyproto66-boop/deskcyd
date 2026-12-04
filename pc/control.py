@@ -46,6 +46,7 @@ TYPES = {
     "pcstats":   ("PC stats (CPU, GPU, RAM)", "PC", "chip", "#76B900"),
     "air":       ("Air quality (VOC meter)", "Air", "wave", "#30D158"),
     "filament":  ("Filament spools (opens the list on this PC)", "Filament", "cube", "#FF9F0A"),
+    "radar":     ("Network radar (Packet Radar ESP32)", "Radar", "wave", "#3CFF82"),
 }
 STEP_TYPES = ["open", "keys", "text", "media", "playlist", "powerplan", "command", "xm4", "lights", "plug", "roku",
               "wait"]
@@ -193,7 +194,7 @@ def payload():
         item = {
             "id": t.get("id", ""),
             "k": {"lights": "l", "timer": "m", "roku": "r", "printer": "p", "pcstats": "s",
-                  "air": "v"}.get(typ, "a"),
+                  "air": "v", "radar": "w"}.get(typ, "a"),
             "lb": fold(t.get("label") or TYPES.get(typ, ("", "Tile"))[1])[:26],
             "sb": fold(sub)[:26],
             "bd": fold(badge)[:7],
@@ -217,6 +218,14 @@ def payload():
                 item["fw"] = 1 if sp.get("warn") else 0
         if typ == "air":                         # the screen asks the meter itself
             item["ip"] = hub.resolve(t.get("host") or "voc-meter.local")[:30]
+        if typ == "radar":                       # the screen asks the radar itself; names come from here
+            item["ip"] = hub.resolve(t.get("host") or "packet-radar.local")[:30]
+            known = {}
+            for o in tiles():                    # your own tiles' devices get their tile's name
+                h = (o.get("host") or "").split(":")[0]
+                if h and o.get("type") in ("printer", "plug", "air", "roku"):
+                    known[hub.resolve(h)] = o.get("label") or TYPES.get(o.get("type"), ("", "Device"))[1]
+            item["nm"] = [[m, fold(n)[:15]] for m, n in hub.lan_names(known)[:24]]
         out.append(item)
     return out
 
@@ -1348,6 +1357,13 @@ class _Fields:
         self.tk.Label(self.frame, text="The screen reads the VOC meter itself, so it works with the PC off. "
                       "Tap the tile for the graph and Set clean air; the screen warns you on any page when "
                       "the air turns red. Tip: an IP from Find meter is the most reliable.", fg="#666",
+                      wraplength=440, justify="left").pack(fill="x")
+
+    def _radar(self):
+        self._entry("host", "Radar address", self.data.get("host") or "packet-radar.local", width=24)
+        self.tk.Label(self.frame, text="Needs a spare ESP32 running Packet Radar (install it from "
+                      "proxyproto66-boop.github.io/packet-radar). The screen reads it itself; this PC adds the "
+                      "names of the devices it knows. It only hears 2.4 GHz Wi-Fi.", fg="#666",
                       wraplength=440, justify="left").pack(fill="x")
 
     def _pcstats(self):

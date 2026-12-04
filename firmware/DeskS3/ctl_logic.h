@@ -214,7 +214,7 @@ void ctlTimers(uint32_t now) {
     if ((int32_t)(now - t.tEnd) >= 0) {
       t.tRun = false;
       t.tLeft = 0;
-      timerBeeps = 6;
+      timerBeeps = 3;
       timerBeepAt = now;
       airBeeps = false;
       char m[48];
@@ -225,7 +225,7 @@ void ctlTimers(uint32_t now) {
   }
   if (vTimerEnd && (int32_t)(now - vTimerEnd) >= 0) {
     vTimerEnd = 0;
-    timerBeeps = 6;
+    timerBeeps = 3;
     timerBeepAt = now;
     airBeeps = false;
     showToast("Timer done");
@@ -241,7 +241,7 @@ void ctlTimers(uint32_t now) {
       if (a.base) snprintf(m, sizeof(m), "Air quality high (%.1fx) - ventilate", a.ratio);
       else snprintf(m, sizeof(m), "Air quality high - ventilate");
       showToast(m);
-      timerBeeps = 4;
+      timerBeeps = 2;
       timerBeepAt = now;
       airBeeps = true;
       lastActivity = now;                    // wake the screen if it was dimmed
@@ -250,11 +250,11 @@ void ctlTimers(uint32_t now) {
     }
   }
   if (timerBeeps > 0 && (int32_t)(now - timerBeepAt) >= 0) {
-    sound::tick(max(ui.chirpVol, 45));
+    sound::play(sndFor(ui, airBeeps ? SE_ALERT : SE_DONE), ui.alertVol);
     if (!airBeeps) haptic::play(haptic::PULSE);
-    else if (timerBeeps == 4) haptic::play(haptic::LONG);
+    else if (timerBeeps == 2) haptic::play(haptic::LONG);
     timerBeeps--;
-    timerBeepAt = now + (timerBeeps % 2 ? 160 : 520);
+    timerBeepAt = now + 1300;
   }
   // running timers count down on the tile once a second
   if (anyRun && ui.page == 1 && !ctl.panel && ui.idleP <= 0 && now / 1000 != lastSec) {
@@ -1225,7 +1225,7 @@ void ctlNetPrinters() {
       char m[48];
       snprintf(m, sizeof(m), "%s: print finished", name);
       showToast(m);
-      timerBeeps = 6;
+      timerBeeps = 3;
       timerBeepAt = millis();
       airBeeps = false;
     }

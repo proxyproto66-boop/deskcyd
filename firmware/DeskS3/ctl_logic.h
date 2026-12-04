@@ -105,7 +105,7 @@ void govHandle(const char *buf, uint32_t from, uint32_t now) {
 }
 
 void govService(uint32_t now) {
-  if (WiFi.status() != WL_CONNECTED || !ctlHasLights()) return;
+  if (WiFi.status() != WL_CONNECTED || (!ctlHasLights() && !nsch)) return;
   if (!govOk) {
     govOk = govUdp.begin(4002);
     if (!govOk) return;
@@ -521,6 +521,14 @@ void ctlPanelTap(int x, int y) {
       drawAll();
       return;
     }
+    if (y >= 292 && nsch && !ctl.follow) {          // the schedule line: pause / resume
+      chirp();
+      schPaused = !schPaused;
+      prefs.putBool("schp", schPaused);
+      showToast(schPaused ? "Light schedules paused" : "Light schedules on");
+      drawAll();
+      return;
+    }
     if (y > LP_SW_Y - 30 && y < LP_SW_Y + 30) {
       int i = (x - LP_SW_X0 + LP_SW_DX / 2) / LP_SW_DX;
       if (i >= 0 && i < 8) { chirp(); ctlAllSwatch(i); drawAll(); }
@@ -654,6 +662,136 @@ void animateControl(uint32_t now) {
 }
 
 // ================================================================
+// Light schedules: steps at clock times or around sunrise / sunset, for every bulb. A step sets a
+// state (on or off, maybe a brightness and colour); it never toggles, so a step that finds the
+// lights already that way changes nothing.
+// ================================================================
+int32_t schLastMin = -1;          // the last local minute we looked at (minutes since 1970)
+bool schCaught = false;           // after start-up, put the lights how the schedule says, once
+bool schRedo = true;              // work out the "Next:" line again
+
+// local minute of the day of sunrise or sunset (NOAA's simple formula), or -1 if not known
+static int schSun(int32_t day, bool rise) {
+  if (!ui.wx.valid || (ui.wx.lat == 0 && ui.wx.lon == 0)) return -1;
+  time_t tt = (time_t)day * 86400;
+  struct tm tmv;
+  gmtime_r(&tt, &tmv);
+  float g = 2 * PI / 365.0f * tmv.tm_yday;
+  float eq = 229.18f * (0.000075f + 0.001868f * cosf(g) - 0.032077f * sinf(g) - 0.014615f * cosf(2 * g) - 0.040849f * sinf(2 * g));
+  float dec = 0.006918f - 0.399912f * cosf(g) + 0.070257f * sinf(g) - 0.006758f * cosf(2 * g) + 0.000907f * sinf(2 * g) -
+              0.002697f * cosf(3 * g) + 0.00148f * sinf(3 * g);
+  float lat = ui.wx.lat * DEG_TO_RAD;
+  float c = cosf(90.833f * DEG_TO_RAD) / (cosf(lat) * cosf(dec)) - tanf(lat) * tanf(dec);
+  if (c < -1 || c > 1) return -1;               // the sun doesn't rise or set that day
+  float ha = acosf(c) * RAD_TO_DEG;
+  float utcMin = 720 - 4 * (ui.wx.lon + (rise ? ha : -ha)) - eq;
+  int m = (int)lroundf(utcMin + ui.tzoff / 60.0f);
+  return ((m % 1440) + 1440) % 1440;
+}
+
+// every step on that day: fn(absolute local minute, step, isTheAutoOff)
+template <typename F> static void schDay(int32_t day, F fn) {
+  int wd = (int)(((day + 4) % 7 + 7) % 7);      // 1 Jan 1970 was a Thursday
+  for (int i = 0; i < nsch; i++) {
+    const Sched &s = sch[i];
+    if (!s.en || !(s.days & (1 << wd))) continue;
+    for (int j = 0; j < s.ns; j++) {
+      const SchStep &p = s.st[j];
+      int m = p.t;
+      if (p.ref) {
+        int b = schSun(day, p.ref == 1);
+        if (b < 0) continue;
+        m = b + p.t;
+      }
+      m = constrain(m, 0, 1439);
+      fn(day * 1440 + m, p, false);
+      if (p.act && p.off > 0) fn(day * 1440 + m + p.off, p, true);   // may run past midnight
+    }
+  }
+}
+
+static void schApply(const SchStep &p, bool autoOff) {
+  if (!ctl.nb) return;
+  if (autoOff || !p.act) {
+    ctlAllPower(false);
+  } else {
+    bool sw = p.sw >= 0 && p.sw < 8;
+    if (sw && ctl.follow) { ctl.follow = false; prefs.putBool("lfol", false); }
+    for (int i = 0; i < ctl.nb; i++) {
+      govTurn(i, true);
+      if (p.bri > 0) govBri(i, p.bri);
+      if (sw) govSwatch(i, p.sw);
+    }
+    ctl.gOn = true;
+    if (p.bri > 0) ctl.gBri = p.bri;
+    if (sw) { ctl.gSw = p.sw; prefs.putInt("lsw", p.sw); }
+    ctl.sync = true;
+  }
+  if (ui.page == 1) drawAll();
+}
+
+// the latest step at or before minute M (yesterday counts too), so a restart picks up where it was
+static void schCatchUp(int32_t M) {
+  int32_t day = M / 1440, best = -1;
+  SchStep bp = {};
+  bool bao = false;
+  for (int32_t d = day - 1; d <= day; d++)
+    schDay(d, [&](int32_t a, const SchStep &p, bool ao) {
+      if (a <= M && a >= best) { best = a; bp = p; bao = ao; }
+    });
+  if (best >= 0) schApply(bp, bao);
+}
+
+static void schMakeNext(int32_t M) {
+  int32_t day = M / 1440, best = INT32_MAX;
+  bool on = false;
+  for (int32_t d = day; d <= day + 2; d++)
+    schDay(d, [&](int32_t a, const SchStep &p, bool ao) {
+      if (a > M && a < best) { best = a; on = p.act && !ao; }
+    });
+  char old[sizeof(schNext)];
+  strcpy(old, schNext);
+  if (best == INT32_MAX) {
+    strcpy(schNext, "No schedule steps in the next 2 days");
+  } else {
+    int mm = best % 1440;
+    char t[8], ap[4];
+    fmtClock(ui, mm / 60, mm % 60, t, ap);
+    int dd = best / 1440 - day;
+    snprintf(schNext, sizeof(schNext), "Next: %s%s%s%s - lights %s", dd == 1 ? "tomorrow " : dd > 1 ? "in 2 days, " : "",
+             t, ap[0] ? " " : "", ap, on ? "on" : "off");
+  }
+  if (strcmp(old, schNext) && ui.page == 1 && ctl.panel == 1) drawAll();
+}
+
+void schTick(uint32_t now) {
+  static uint32_t lastRun = 0;
+  if (now - lastRun < 1000) return;
+  lastRun = now;
+  if (!ui.timeValid || !nsch) { schNext[0] = 0; return; }
+  int32_t M = (int32_t)((ui.utc + ui.tzoff) / 60);
+  static uint32_t foundAt = 0;               // give every bulb a few seconds to answer first
+  if (ctl.nb && !foundAt) foundAt = now;
+  if (!schCaught && foundAt && now - foundAt > 8000 && !schPaused) {
+    schCaught = true;
+    schCatchUp(M);
+  } else if (schLastMin >= 0 && M != schLastMin && !schPaused && ctl.nb) {
+    if (M > schLastMin && M - schLastMin <= 5) {
+      for (int32_t m = schLastMin + 1; m <= M; m++) {
+        int32_t day = m / 1440;
+        for (int32_t d = day - 1; d <= day; d++)
+          schDay(d, [&](int32_t a, const SchStep &p, bool ao) { if (a == m) schApply(p, ao); });
+      }
+    } else {
+      schCatchUp(M);                 // the clock jumped: just get the lights right
+    }
+  }
+  if (M != schLastMin) schRedo = true;
+  schLastMin = M;
+  if (schRedo) { schRedo = false; schMakeNext(M); }
+}
+
+// ================================================================
 // Network task side
 // ================================================================
 CtlTile tilesTmp[CTL_MAX];
@@ -689,7 +827,33 @@ bool ctlApplyTiles(const String &body, const char *ver, bool save) {
     strncpy(t.ip, o["ip"] | "", sizeof(t.ip) - 1);
     n++;
   }
+  // light schedules: [{"n":name,"e":on,"d":days,"s":[[ref,t,act,bri,sw,off],...]}]
+  static Sched schTmp[SCH_MAX];
+  int ns = 0;
+  for (JsonObject o : d["sch"].as<JsonArray>()) {
+    if (ns >= SCH_MAX) break;
+    Sched &sc = schTmp[ns];
+    memset(&sc, 0, sizeof(sc));
+    strncpy(sc.n, o["n"] | "", sizeof(sc.n) - 1);
+    sc.en = (o["e"] | 1) != 0;
+    sc.days = (uint8_t)(o["d"] | 127);
+    for (JsonVariant v : o["s"].as<JsonArray>()) {
+      if (sc.ns >= SCH_STEPS) break;
+      JsonArray a = v.as<JsonArray>();
+      SchStep &p = sc.st[sc.ns++];
+      p.ref = (uint8_t)(a[0] | 0);
+      p.t = (int16_t)(a[1] | 0);
+      p.act = (uint8_t)(a[2] | 1);
+      p.bri = (int8_t)(a[3] | -1);
+      p.sw = (int8_t)(a[4] | -1);
+      p.off = (int16_t)(a[5] | 0);
+    }
+    ns++;
+  }
   LOCK();
+  memcpy(sch, schTmp, sizeof(Sched) * ns);
+  nsch = ns;
+  schRedo = true;
   // keep running timers (matched by tile id)
   for (int i = 0; i < n; i++)
     for (int j = 0; j < ctl.n; j++)

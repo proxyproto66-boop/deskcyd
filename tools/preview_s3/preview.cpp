@@ -117,7 +117,12 @@ int main() {
   renderScreen(c, s); save(c, "control-press.ppm");
   ctl.pressed = -1; ctl.pressK = 1;
   ctl.panel = 1;
+  nsch = 1;
+  strcpy(schNext, "Next: 5:30 PM - lights on");
   renderScreen(c, s); save(c, "control-lights.ppm");
+  schPaused = true;
+  renderScreen(c, s); save(c, "control-lights-paused.ppm");
+  schPaused = false;
   ctl.panel = 2; ctl.sync = false;
   renderScreen(c, s); save(c, "control-eachbulb.ppm");
   ctl.panel = 0; ctl.sync = true;

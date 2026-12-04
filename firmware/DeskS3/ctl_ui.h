@@ -131,6 +131,49 @@ RokuDev rk[RK_MAX];
 int nrk = 0, rkSel = 0;
 bool rkLoaded = false;
 
+// ---- network radar: a spare ESP32 ("Packet Radar") counts who talks on the Wi-Fi ----
+#define RD_MAX 40
+#define RD_NAMES 24
+struct RadarDev { uint8_t mac[6]; int8_t rssi; uint16_t pm; uint16_t ago; uint32_t kb; };
+struct RadarSt {
+  char id[12] = "";
+  char ip[32] = "";
+  bool seen = false, online = false;
+  int n = 0, ch = 0;
+  RadarDev d[RD_MAX];
+  uint32_t nextAt = 0;
+  int sel = -1;                 // the device tapped on the radar
+} rad;
+bool hasRadar = false;
+struct RadarName { uint8_t mac[6]; char n[16]; };
+RadarName radN[RD_NAMES];       // names the PC knows (from its network list)
+int nradN = 0;
+
+static bool hexMac(const char *s, uint8_t *m) {
+  for (int i = 0; i < 6; i++) {
+    unsigned v;
+    if (!s[i * 2] || !s[i * 2 + 1] || sscanf(s + i * 2, "%2x", &v) != 1) return false;
+    m[i] = (uint8_t)v;
+  }
+  return true;
+}
+static void radarName(const RadarDev &d, char *out, int len) {
+  for (int i = 0; i < nradN; i++)
+    if (memcmp(radN[i].mac, d.mac, 6) == 0) { strncpy(out, radN[i].n, len - 1); out[len - 1] = 0; return; }
+  // unknown: phones use a private address (second digit 2, 6, A or E)
+  bool priv = d.mac[0] & 2;
+  snprintf(out, len, "%s %02X%02X", priv ? "Phone?" : "Device", d.mac[4], d.mac[5]);
+}
+// where a device sits on the radar: its direction comes from its address, its distance from its signal
+static void radarPos(const RadarDev &d, float cx, float cy, float R, float &x, float &y) {
+  uint32_t h = 2166136261u;
+  for (int i = 0; i < 6; i++) h = (h ^ d.mac[i]) * 16777619u;
+  float ang = (h % 3600) / 3600.0f * 2 * (float)M_PI;
+  float r = d.rssi == 0 ? 0.92f : fminf(0.95f, fmaxf(0.12f, (-35 - d.rssi) / 55.0f));
+  x = cx + cosf(ang) * r * R;
+  y = cy + sinf(ang) * r * R;
+}
+
 // ---- light schedules (made in the PC app, run by the screen itself so they work with the PC off) ----
 #define SCH_MAX 8
 #define SCH_STEPS 10
@@ -495,6 +538,16 @@ static void drawCtlTile(Canvas &c, const UiState &s, int i, int x, int y, int w,
       if (t.w) snprintf(sub, sizeof(sub), "CPU %d%%  GPU %d%%  RAM %d%%", pcs.cpu, pcs.gpu < 0 ? 0 : pcs.gpu, pcs.ramPct);
       else snprintf(sub, sizeof(sub), "C %d%%  G %d%%", pcs.cpu, pcs.gpu < 0 ? 0 : pcs.gpu);
     } else strcpy(sub, "Waiting for PC");
+  } else if (t.k == 'w') {
+    on = rad.online;
+    if (!rad.seen) strcpy(sub, "Looking...");
+    else if (!rad.online) strcpy(sub, "Not answering");
+    else {
+      int busy = 0;
+      for (int k2 = 0; k2 < rad.n; k2++) busy += rad.d[k2].pm >= 60;
+      snprintf(sub, sizeof(sub), "%d device%s%s", rad.n, rad.n == 1 ? "" : "s", busy ? "" : "");
+      if (busy) snprintf(sub + strlen(sub), sizeof(sub) - strlen(sub), ", %d busy", busy);
+    }
   } else if (t.k == 'v') {
     int as = airSlotOf(t.id);
     if (as >= 0) {
@@ -972,6 +1025,77 @@ static void renderAir(Canvas &c, const UiState &s) {
 }
 
 // ---------------- the page ----------------
+// ---------------- network radar panel ----------------
+#define RD_CX 158
+#define RD_CY 184
+#define RD_R 124
+static void renderRadar(Canvas &c, const UiState &s) {
+  themeBg(c);
+  drawCloseButton(c);
+  c.text(20, 22, "Network radar", F_TITLE, C_WHITE);
+  char hdr[40];
+  if (rad.online) snprintf(hdr, sizeof(hdr), "%d devices  ch %d", rad.n, rad.ch);
+  else strcpy(hdr, rad.seen ? "Radar not answering" : "Looking for the radar...");
+  c.text(20 + c.textWidth("Network radar", F_TITLE) + 12, 30, hdr, F_SMALL, C_APPLE_GREY2);
+  uint16_t grn = rgb(60, 255, 130), dim = mix565(C_BG, grn, 60), faint = mix565(C_BG, grn, 30);
+  // rings, cross, sweep
+  c.fillCircle(RD_CX, RD_CY, RD_R, mix565(C_BG, rgb(0, 40, 18), 200));
+  for (int k = 1; k <= 3; k++) c.ring(RD_CX, RD_CY, RD_R * k / 3.0f, 1.2f, dim);
+  c.line(RD_CX - RD_R, RD_CY, RD_CX + RD_R, RD_CY, 1, faint);
+  c.line(RD_CX, RD_CY - RD_R, RD_CX, RD_CY + RD_R, 1, faint);
+  float sw = (millis() % 4000) / 4000.0f * 2 * (float)M_PI;
+  for (int k = 12; k >= 0; k--) {                    // the fading trail behind the sweep
+    float a = sw - k * 0.045f;
+    c.line(RD_CX, RD_CY, RD_CX + cosf(a) * RD_R, RD_CY + sinf(a) * RD_R, k ? 2.2f : 2.6f,
+           mix565(C_BG, grn, (uint8_t)(k ? 140 - k * 10 : 255)));
+  }
+  if (!rad.online) {
+    c.textCentered(RD_CX, RD_CY - 8, rad.seen ? "No answer" : "...", F_BODY, C_APPLE_GREY2);
+  }
+  // devices: a dot each; it glows right after it talks, and when the sweep passes it
+  for (int i = 0; i < rad.n; i++) {
+    const RadarDev &d = rad.d[i];
+    float x, y;
+    radarPos(d, RD_CX, RD_CY, RD_R, x, y);
+    float da = fmodf(sw - atan2f(y - RD_CY, x - RD_CX) + 4 * (float)M_PI, 2 * (float)M_PI);   // how long since the sweep passed
+    float lit = da < 1.2f ? 1 - da / 1.2f : 0;
+    float r = 3.5f + fminf(5, log2f(1 + d.pm) * 0.7f);
+    if (d.ago <= 2) c.fillCircle(x, y, r + 7, grn, 50);
+    c.fillCircle(x, y, r, mix565(dim, rgb(200, 255, 220), (uint8_t)(120 + 135 * fmaxf(lit, d.ago <= 2 ? 1 : 0.3f))));
+    if (i == rad.sel) c.ring(x, y, r + 5, 2, C_WHITE);
+  }
+  // right: the busiest ones
+  int order[RD_MAX], m = 0;
+  for (int i = 0; i < rad.n; i++) order[m++] = i;
+  for (int i = 0; i < m; i++)
+    for (int j = i + 1; j < m; j++)
+      if (rad.d[order[j]].pm > rad.d[order[i]].pm) { int t = order[i]; order[i] = order[j]; order[j] = t; }
+  int lx = 300, ly = 70;
+  c.text(lx, ly, "Busiest", F_SUB, C_APPLE_GREY2);
+  for (int k = 0; k < m && k < 5; k++) {
+    const RadarDev &d = rad.d[order[k]];
+    char nm[18], v[16];
+    radarName(d, nm, sizeof(nm));
+    snprintf(v, sizeof(v), "%d/min", d.pm);
+    int y = ly + 24 + k * 30;
+    if (order[k] == rad.sel) c.fillRoundRect(lx - 6, y - 4, 176, 28, 8, C_APPLE_CARD);
+    c.textFit(lx, y, nm, F_SMALL, C_WHITE, 104);
+    c.textRight(lx + 164, y, v, F_SMALL, C_APPLE_GREY2);
+  }
+  // the chosen one
+  if (rad.sel >= 0 && rad.sel < rad.n) {
+    const RadarDev &d = rad.d[rad.sel];
+    char nm[18], ln[48];
+    radarName(d, nm, sizeof(nm));
+    c.textFit(lx, 262, nm, F_BODYB, C_WHITE, 170);
+    if (d.rssi) snprintf(ln, sizeof(ln), "%d dBm  %u kB  %ds ago", d.rssi, (unsigned)d.kb, d.ago);
+    else snprintf(ln, sizeof(ln), "%u kB  %ds ago", (unsigned)d.kb, d.ago);
+    c.textFit(lx, 288, ln, F_SUB, C_APPLE_GREY2, 176);
+  } else if (rad.online) {
+    c.text(lx, 270, "Tap a dot for details", F_SUB, C_APPLE_GREY2);
+  }
+}
+
 static void renderControl(Canvas &c, const UiState &s) {
   if (ctl.panel == 1) { renderLightsPanel(c, s); drawToast(c, s); return; }
   if (ctl.panel == 2) { renderEachBulb(c, s); drawToast(c, s); return; }
@@ -979,6 +1103,7 @@ static void renderControl(Canvas &c, const UiState &s) {
   if (ctl.panel == 4) { renderPrinter(c, s); drawToast(c, s); return; }
   if (ctl.panel == 5) { renderPcStats(c, s); drawToast(c, s); return; }
   if (ctl.panel == 6) { renderAir(c, s); drawToast(c, s); return; }
+  if (ctl.panel == 7) { renderRadar(c, s); drawToast(c, s); return; }
   uint32_t now = millis();
   themeBg(c);
   if (!ctl.loaded || ctl.n == 0) {

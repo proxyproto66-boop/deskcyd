@@ -132,6 +132,27 @@ int main() {
   ctl.confirm = 2;
   renderScreen(c, s); save(c, "control-confirm.ppm");
   ctl.confirm = -1;
+  // themes: the Control center, the Lights panel, the idle clock and Settings in each
+  {
+    const int TH[] = {TH_FEMBOY, TH_SYNTH, TH_LOFI};
+    const char *TN[] = {"femboy", "synthwave", "lofi"};
+    for (int k = 0; k < 3; k++) {
+      char fn[64];
+      themeColors(TH[k]); s.theme = TH[k];
+      s.page = 1; ctl.panel = 0;
+      renderScreen(c, s); snprintf(fn, sizeof(fn), "theme-%s-control.ppm", TN[k]); save(c, fn);
+      ctl.panel = 1;
+      renderScreen(c, s); snprintf(fn, sizeof(fn), "theme-%s-lights.ppm", TN[k]); save(c, fn);
+      ctl.panel = 0;
+      bool tv = s.timeValid; s.timeValid = true; s.utc = 1764800000; s.idleP = 1;
+      renderScreen(c, s); snprintf(fn, sizeof(fn), "theme-%s-idle.ppm", TN[k]); save(c, fn);
+      s.idleP = 0; s.timeValid = tv;
+      s.page = 2;
+      renderScreen(c, s); snprintf(fn, sizeof(fn), "theme-%s-settings.ppm", TN[k]); save(c, fn);
+      s.page = 1;
+    }
+    themeColors(TH_DEFAULT); s.theme = TH_DEFAULT;
+  }
   // hub tiles and panels: printer, Roku, PC stats
   {
     CtlTile &t = ctl.t[9];

@@ -1,0 +1,660 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DeskCYD</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{--bg:#0D0E12;--side:#121318;--card:#14161C;--card2:#181A21;--line:#1F2129;--line2:#2A2D38;--field:#0F1015;
+--text:#E8E9ED;--soft:#C9CCD6;--dim:#9A9EAB;--faint:#6B6F7B;--accent:#3DDC97;--onacc:#06140D;--warn:#FFB347;--bad:#FF8A95}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;font-size:14px}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer}
+a{color:var(--soft);text-decoration:none}
+.app{min-height:100vh;display:flex;flex-wrap:wrap}
+nav{flex:1 1 210px;max-width:230px;background:var(--side);border-right:1px solid var(--line);padding:22px 12px;display:flex;flex-direction:column;gap:3px}
+.brand{display:flex;align-items:center;gap:10px;padding:0 10px 18px;font-weight:700;font-size:17px}
+.brand i{width:28px;height:20px;border:2px solid var(--accent);border-radius:5px}
+nav a{padding:10px 12px;border-radius:8px}
+nav a:hover{background:#191B22;color:#fff}
+nav a.on{background:#1E2029;color:#fff;font-weight:600}
+.status{margin-top:auto;padding:12px;border-radius:10px;background:var(--card2);display:flex;flex-direction:column;gap:4px}
+.status b{display:flex;align-items:center;gap:8px;font-size:13px}
+.status b i{width:8px;height:8px;border-radius:4px;background:var(--faint)}
+.status b i.ok{background:var(--accent)}
+.status span{font-size:12px;color:var(--dim)}
+main{flex:999 1 560px;min-width:0;padding:26px 30px 40px;display:flex;flex-direction:column;gap:20px}
+.head{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:14px}
+h1{margin:0;font-size:27px;font-weight:700;letter-spacing:-.02em}
+h2{margin:0;font-size:16px;font-weight:600}
+.sub{margin:5px 0 0;color:var(--dim)}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.btn{height:38px;padding:0 15px;border-radius:9px;border:1px solid var(--line2);background:#16181F;font-weight:500;white-space:nowrap}
+.btn:hover{background:#1C1E26}
+.btn.pri{background:var(--accent);border-color:var(--accent);color:var(--onacc);font-weight:600}
+.btn.pri:hover{filter:brightness(1.08)}
+.btn.sm{height:32px;padding:0 11px;font-size:13px}
+.btn.danger{color:var(--bad);border-color:#4A2229;background:transparent}
+.btn:disabled{opacity:.45;cursor:default}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px}
+label.f{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--dim);font-weight:500}
+input.t,select.t{height:38px;border-radius:8px;border:1px solid var(--line2);background:var(--field);padding:0 11px;font-size:14px;color:var(--text);min-width:0}
+input.t:focus,select.t:focus,.btn:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.sw{width:46px;height:26px;border-radius:13px;border:0;background:var(--line2);padding:3px;display:flex;flex:none}
+.sw::after{content:"";width:20px;height:20px;border-radius:10px;background:#fff}
+.sw.on{background:var(--accent);justify-content:flex-end}
+.empty{padding:30px;text-align:center;color:var(--dim);border:1px dashed var(--line2);border-radius:14px}
+#toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:#22252F;border:1px solid var(--line2);padding:11px 16px;border-radius:10px;box-shadow:0 8px 30px #0008;opacity:0;pointer-events:none;transition:opacity .2s;max-width:80vw}
+#toast.show{opacity:1}
+#toast.err{border-color:#6A2A33;color:#FFC2C8}
+/* tiles */
+.tw{display:flex;flex-wrap:wrap;gap:22px;align-items:flex-start}
+.bezel{flex:0 1 640px;min-width:300px;display:flex;flex-direction:column;gap:12px}
+.glass{padding:16px;border-radius:22px;background:#050506;border:1px solid #23252E}
+.scr{aspect-ratio:3/2;border-radius:6px;background:#000;padding:2.3% 2%;display:flex;flex-direction:column;gap:2.5%}
+.scr .top{display:flex;justify-content:space-between;font-size:12px;color:#8E929E}
+.grid{flex:1;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));grid-template-rows:repeat(3,minmax(0,1fr));gap:2.2%}
+.tile{border-radius:11px;border:2px solid transparent;background:#15161B;padding:9px;display:flex;flex-direction:column;justify-content:space-between;text-align:left;min-width:0;min-height:0;position:relative}
+.tile:hover{background:#1A1C23}
+.tile.sel{border-color:var(--accent)}
+.tile.drag{opacity:.35}
+.tile.over{box-shadow:-4px 0 0 var(--accent)}
+.tile .ic{width:26px;height:26px;display:flex}
+.tile .ic svg{width:26px;height:26px}
+.tile .nm{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tile .sb{font-size:11px;color:#B7BAC4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tile .bd{position:absolute;top:7px;right:8px;font-size:10px;font-weight:700;background:#FF453A;color:#fff;border-radius:8px;padding:1px 6px}
+.add{border:2px dashed #2A2D38;background:transparent;color:#8E929E;align-items:center;justify-content:center;font-size:13px}
+.pages{display:flex;gap:8px;flex-wrap:wrap}
+.pill{height:32px;padding:0 14px;border-radius:16px;border:1px solid var(--line2);background:transparent;color:var(--dim);font-size:13px}
+.pill.on{background:#E8E9ED;border-color:#E8E9ED;color:#0D0E12;font-weight:600}
+.pill.drop{border-color:var(--accent);color:var(--accent)}
+.panel{flex:1 1 300px;min-width:280px;display:flex;flex-direction:column;gap:15px}
+.ph{display:flex;align-items:center;gap:12px}
+.ph .ic{width:40px;height:40px;border-radius:11px;display:flex;align-items:center;justify-content:center}
+.ph .ic svg{width:24px;height:24px}
+.icons{display:grid;grid-template-columns:repeat(auto-fill,minmax(38px,1fr));gap:6px}
+.icons button{height:38px;border-radius:8px;border:1px solid var(--line2);background:var(--field);display:flex;align-items:center;justify-content:center}
+.icons button svg{width:20px;height:20px}
+.icons button.on{border-color:var(--accent);background:#17261F}
+.swatches{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.swatches button{width:28px;height:28px;border-radius:14px;border:2px solid transparent}
+.swatches button.on{border-color:#fff}
+.swatches input{width:34px;height:30px;border:0;background:none;padding:0}
+.types{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}
+.types button{text-align:left;padding:12px;border-radius:11px;border:1px solid var(--line2);background:var(--field);display:flex;gap:10px;align-items:center}
+.types button:hover{border-color:var(--accent)}
+.types .ic{width:30px;height:30px;flex:none;display:flex;align-items:center;justify-content:center;border-radius:8px}
+.types .ic svg{width:18px;height:18px}
+.hint{font-size:12px;color:var(--dim);line-height:1.45}
+/* lights */
+.days{display:flex;gap:4px}
+.days button{width:30px;height:30px;border-radius:15px;border:0;background:#1B1D25;color:var(--faint);font-size:12px;font-weight:600}
+.days button.on{background:#2A3B33;color:#9FF0C8}
+.tl{position:relative;height:34px;border-radius:8px;background:var(--field);overflow:hidden}
+.tl .seg{position:absolute;top:4px;bottom:4px;border-radius:6px;padding:0 8px;display:flex;align-items:center;font-size:11px;font-weight:600;color:#15110A;white-space:nowrap;overflow:hidden}
+.tl .now{position:absolute;top:0;bottom:0;width:2px;background:#fff}
+.tl .tick{position:absolute;top:0;bottom:0;width:1px;background:#1E2029}
+.hours{display:flex;justify-content:space-between;font-size:11px;color:#8E929E;font-family:Consolas,monospace}
+.steps{display:flex;flex-direction:column;gap:8px}
+.step{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px;border-radius:10px;background:#101117;border:1px solid var(--line)}
+.step .t{height:34px}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{padding:6px 10px;border-radius:7px;background:#1B1D25;font-size:12px;color:var(--soft)}
+/* filament */
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}
+.spools{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:14px}
+.spool{text-align:left;display:flex;flex-direction:column;gap:12px;border:1px solid var(--line)}
+.spool:hover{border-color:#343846}
+.spool.low{border-color:#4A3A1F}
+.spool.sel{border-color:var(--accent)}
+.reel{width:40px;height:40px;border-radius:20px;border:6px solid #23252E;flex:none}
+.bar{height:8px;border-radius:4px;background:#23252E;overflow:hidden}
+.bar i{display:block;height:8px;background:var(--accent)}
+.fw{display:flex;flex-wrap:wrap;gap:22px;align-items:flex-start}
+.fw>.list{flex:999 1 480px;min-width:0;display:flex;flex-direction:column;gap:16px}
+.fw>.panel{flex:1 1 300px}
+.grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+</style>
+</head>
+<body>
+<div class="app">
+<nav aria-label="Sections">
+<div class="brand"><i></i>DeskCYD</div>
+<a href="#tiles" data-s="tiles">Tiles</a>
+<a href="#lights" data-s="lights">Lights &amp; schedules</a>
+<a href="#filament" data-s="filament">Filament</a>
+<div class="status" id="status"><b><i></i>Looking for the screen...</b><span></span></div>
+</nav>
+<main id="main"></main>
+</div>
+<div id="toast" role="status" aria-live="polite"></div>
+<script>
+"use strict";
+const KEY = new URLSearchParams(location.search).get("k") || "";
+let S = null;                 // last state from the PC
+let section = "tiles";
+const ui = {sel: null, page: 0, adding: false, confirm: null, spool: null, fFilter: "All", openSched: -1};
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+
+async function api(path, body) {
+  const r = await fetch("/app/api/" + path, {method: body === undefined ? "GET" : "POST",
+    headers: {"X-Key": KEY, "Content-Type": "application/json"}, body: body === undefined ? undefined : JSON.stringify(body)});
+  let j = {};
+  try { j = await r.json(); } catch (e) {}
+  if (!r.ok || j.ok === false) throw new Error(j.error || ("Error " + r.status));
+  return j;
+}
+let toastT = 0;
+function toast(msg, err) {
+  const t = $("#toast");
+  t.textContent = msg; t.className = "show" + (err ? " err" : "");
+  clearTimeout(toastT); toastT = setTimeout(() => t.className = "", 3200);
+}
+async function act(path, body, ok) {
+  try { const j = await api(path, body); if (ok) toast(ok); await refresh(true); return j; }
+  catch (e) { toast(e.message, true); await refresh(true); }
+}
+
+// ---------------- icons (same names the screen draws) ----------------
+const P = {
+  star: "M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z",
+  app: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
+  folder: "M3 6.5h6.5l2 2H21V19H3z",
+  globe: "M12 3a9 9 0 100 18 9 9 0 000-18zM3 12h18M12 3c2.8 3 2.8 15 0 18M12 3c-2.8 3-2.8 15 0 18",
+  cube: "M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9",
+  pad: "M6 9h12a3 3 0 013 3v2a3 3 0 01-5.2 2l-1.3-1.5h-5L8.2 16A3 3 0 013 14v-2a3 3 0 013-3zM8 11v3M6.5 12.5h3M15.5 12h.01M17.5 13.5h.01",
+  bolt: "M13 2L5 13.5h6L10 22l8-11.5h-6z",
+  note: "M9 18V5l11-2v13M9 18a3 3 0 11-6 0 3 3 0 016 0zM20 16a3 3 0 11-6 0 3 3 0 016 0z",
+  timer: "M12 7v5l3 2M12 21a8 8 0 100-16 8 8 0 000 16zM9 2h6",
+  bulb: "M9 18h6M10 21h4M12 3a6 6 0 00-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0012 3z",
+  phones: "M4 15v-3a8 8 0 0116 0v3M4 15a2 2 0 012-2h1v7H6a2 2 0 01-2-2zM20 15a2 2 0 00-2-2h-1v7h1a2 2 0 002-2z",
+  plug: "M9 3v5M15 3v5M6 8h12v3a6 6 0 01-12 0zM12 17v4",
+  wave: "M2 12h3l3-7 4 14 3-9 2 4h5",
+  keys: "M3 7h18v10H3zM7 11h.01M11 11h.01M15 11h.01M8 14h8",
+  text: "M5 6h14M12 6v13M8 19h8",
+  play: "M7 4l13 8-13 8z",
+  power: "M12 3v8M6.3 6.3a8 8 0 1011.4 0",
+  moon: "M20 14.5A8 8 0 019.5 4a8 8 0 1010.5 10.5z",
+  chip: "M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4",
+  home: "M3 11l9-7 9 7M5 9.5V20h14V9.5M10 20v-6h4v6",
+  lock: "M6 11h12v10H6zM8.5 11V8a3.5 3.5 0 017 0v3",
+  term: "M3 5h18v14H3zM7 9l3 3-3 3M13 15h4",
+};
+const icon = (n, col) => `<svg viewBox="0 0 24 24" fill="none" stroke="${esc(col || "currentColor")}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${P[n] || P.star}"/></svg>`;
+
+// ---------------- helpers ----------------
+const typeInfo = t => (S.types[t] || ["Tile", "Tile", "star", "#5AA2FF"]);
+const tColor = t => t.color || typeInfo(t.type)[3];
+const tIcon = t => t.icon || typeInfo(t.type)[2];
+function mix(hex, a) {        // hex colour at alpha a over the tile background
+  const h = (hex || "#5AA2FF").replace("#", "");
+  const c = [0, 2, 4].map(i => parseInt(h.substr(i, 2), 16) || 0), b = [21, 22, 27];
+  return "rgb(" + c.map((v, i) => Math.round(b[i] + (v - b[i]) * a)).join(",") + ")";
+}
+function layout(tiles) {      // same as the screen: 4 x 3, wide tiles never split across a row
+  let cell = 0, page = 0;
+  return tiles.map(t => {
+    const span = t.wide ? 2 : 1;
+    if (cell % 4 + span > 4) cell += 4 - cell % 4;
+    if (cell + span > 12) { page++; cell = 0; }
+    const r = {page, cell, span}; cell += span; return r;
+  });
+}
+function clock() {
+  const d = new Date(); let h = d.getHours(); const m = String(d.getMinutes()).padStart(2, "0");
+  return ((h % 12) || 12) + ":" + m + (h < 12 ? " AM" : " PM");
+}
+const fmtMin = m => { m = ((Math.round(m) % 1440) + 1440) % 1440; const h = Math.floor(m / 60); return ((h % 12) || 12) + ":" + String(m % 60).padStart(2, "0") + (h < 12 ? " AM" : " PM"); };
+
+// ---------------- data ----------------
+let lastJson = "";
+async function refresh(force) {
+  let j;
+  try { j = await api("state"); } catch (e) { setStatus(null); return; }
+  if (j.goto) location.hash = "#" + j.goto;
+  delete j.goto;
+  const js = JSON.stringify(j);
+  setStatus(j.screen);
+  if (!force && js === lastJson) return;
+  lastJson = js; S = j;
+  if (!force && document.activeElement && document.activeElement.matches("input,select") && $("#main").contains(document.activeElement)) return;
+  render();
+}
+function setStatus(sc) {
+  const el = $("#status");
+  if (!sc) { el.innerHTML = "<b><i></i>Can't reach DeskCYD</b><span>Is the tray app running?</span>"; return; }
+  const fw = sc.fw ? `Firmware v${sc.fw}` + (sc.latest > sc.fw ? ` (v${sc.latest} ready)` : "") : "";
+  el.innerHTML = sc.on ? `<b><i class="ok"></i>Screen connected</b><span>${esc(fw)}</span>`
+                       : `<b><i></i>Screen not seen lately</b><span>${esc(fw || "Changes reach it when it's back")}</span>`;
+}
+
+// ---------------- routing ----------------
+function go() {
+  section = (location.hash || "#tiles").slice(1);
+  if (!["tiles", "lights", "filament"].includes(section)) section = "tiles";
+  document.querySelectorAll("nav a").forEach(a => a.classList.toggle("on", a.dataset.s === section));
+  if (S) render();
+}
+window.addEventListener("hashchange", go);
+function render() {
+  if (!S) return;
+  ({tiles: renderTiles, lights: renderLights, filament: renderFilament})[section]();
+}
+
+// =====================================================================
+// Tiles
+// =====================================================================
+const NEEDS_SETUP = ["open", "keys", "text", "media", "playlist", "powerplan", "scene", "command", "xm4", "plug", "roku", "printer"];
+function renderTiles() {
+  const tiles = S.tiles, lay = layout(tiles);
+  const pages = Math.max(1, (lay.length ? lay[lay.length - 1].page : 0) + 1);
+  if (ui.page >= pages) ui.page = pages - 1;
+  let sel = tiles.findIndex(t => t.id === ui.sel);
+  const cells = [];
+  tiles.forEach((t, i) => {
+    if (lay[i].page !== ui.page) return;
+    const L = t._live || {}, col = tColor(t);
+    const r = Math.floor(lay[i].cell / 4) + 1, c = lay[i].cell % 4 + 1;
+    cells.push(`<button class="tile${i === sel ? " sel" : ""}" draggable="true" data-i="${i}" aria-label="Edit ${esc(t.label)}"
+      style="grid-row:${r};grid-column:${c} / span ${lay[i].span};background:${L.on ? mix(col, .28) : ""}">
+      <span class="ic">${icon(tIcon(t), col)}</span>
+      ${L.badge ? `<span class="bd">${esc(L.badge)}</span>` : ""}
+      <span style="min-width:0;display:flex;flex-direction:column;gap:1px"><span class="nm">${esc(t.label || typeInfo(t.type)[1])}</span>
+      <span class="sb">${esc(L.sub || "")}</span></span></button>`);
+  });
+  const used = lay.filter(x => x.page === ui.page).reduce((a, x) => Math.max(a, x.cell + x.span), 0);
+  if (ui.page === pages - 1 && used < 12 && tiles.length < 36) {
+    const r = Math.floor(used / 4) + 1, c = used % 4 + 1;
+    cells.push(`<button class="tile add" data-add style="grid-row:${r};grid-column:${c}">+ Add</button>`);
+  }
+  let pageBtns = "";
+  for (let p = 0; p < pages; p++) pageBtns += `<button class="pill${p === ui.page ? " on" : ""}" data-page="${p}">Page ${p + 1}</button>`;
+
+  $("#main").innerHTML = `
+  <div class="head"><div><h1>Tiles</h1><p class="sub">The screen's Control center. Drag tiles to move them, click one to edit it.</p></div>
+  <div class="row"><button class="btn pri" data-add>+ Add tile</button></div></div>
+  <div class="tw">
+    <section class="bezel" aria-label="Screen preview">
+      <div class="glass"><div class="scr"><div class="top"><span>Controls</span><span>${clock()}</span></div>
+      <div class="grid" id="grid">${cells.join("")}</div></div></div>
+      <div class="pages">${pageBtns}</div>
+      <p class="hint" style="margin:0">Drop a tile on another to put it there, or on a page button to move it to the end of that page. Changes show on the screen within a second.</p>
+    </section>
+    <section class="card panel" aria-label="Edit tile">${ui.adding ? addPanel() : sel >= 0 ? tilePanel(tiles[sel], sel) : `<div class="empty">Click a tile to edit it,<br>or add a new one.</div>`}</section>
+  </div>`;
+  wireTiles();
+}
+function addPanel() {
+  const order = ["lights", "plug", "printer", "air", "radar", "filament", "pcstats", "timer", "media", "playlist", "open", "keys", "text", "scene", "roku", "xm4", "powerplan", "command"];
+  const keys = order.filter(k => S.types[k]).concat(Object.keys(S.types).filter(k => !order.includes(k)));
+  return `<div class="row" style="justify-content:space-between"><h2>Add a tile</h2><button class="btn sm" data-cancel>Cancel</button></div>
+  <p class="hint" style="margin:0">What should it do?</p>
+  <div class="types">${keys.map(k => { const v = S.types[k]; return `<button data-type="${k}"><span class="ic" style="background:${mix(v[3], .22)}">${icon(v[2], v[3])}</span><span>${esc(v[0])}</span></button>`; }).join("")}</div>`;
+}
+function tilePanel(t, i) {
+  const ti = typeInfo(t.type), col = tColor(t);
+  const cols = ["#5AA2FF", "#1ED760", "#30D158", "#FFD9A8", "#F2994A", "#FF7EB6", "#B38CFF", "#4FC3C9", "#B9BCC4", "#FF453A"];
+  const confirm = ui.confirm === t.id;
+  return `<div class="ph"><span class="ic" style="background:${mix(col, .25)}">${icon(tIcon(t), col)}</span>
+    <div style="min-width:0"><h2>${esc(t.label || ti[1])}</h2><div class="hint">${esc(ti[0])}</div></div></div>
+  <label class="f">Name<input class="t" data-k="label" maxlength="26" value="${esc(t.label || "")}"></label>
+  <label class="f">Second line (optional)<input class="t" data-k="sub" maxlength="26" value="${esc(t.sub || "")}"></label>
+  ${t.type === "timer" ? `<label class="f">Minutes<input class="t" type="number" min="1" max="600" data-k="minutes" value="${esc(t.minutes || 25)}"></label>` : ""}
+  <div class="f" style="display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--dim);font-weight:500">Icon
+    <div class="icons">${S.icons.map(n => `<button data-icon="${n}" class="${n === tIcon(t) ? "on" : ""}" aria-label="Icon ${n}">${icon(n, n === tIcon(t) ? col : "#B7BAC4")}</button>`).join("")}</div></div>
+  <div class="f" style="display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--dim);font-weight:500">Colour
+    <div class="swatches">${cols.map(c => `<button data-color="${c}" class="${c.toLowerCase() === col.toLowerCase() ? "on" : ""}" style="background:${c}" aria-label="Colour ${c}"></button>`).join("")}
+    <input type="color" data-k="color" value="${esc(col)}" aria-label="Pick any colour"></div></div>
+  <div class="row" style="justify-content:space-between"><span>Wide tile (2 spaces)</span><button class="sw${t.wide ? " on" : ""}" data-wide aria-label="Wide tile" aria-pressed="${!!t.wide}"></button></div>
+  ${NEEDS_SETUP.includes(t.type) || ["air", "radar"].includes(t.type) ? `<button class="btn" data-settings>Settings for this tile...</button>
+  <p class="hint" style="margin:-8px 0 0">${t.type === "air" || t.type === "radar" ? "Change the device's address." : "What it opens, presses or controls. Opens in a small window for now."}</p>` : ""}
+  <div class="row">
+    <button class="btn sm" data-move="-1" ${i === 0 ? "disabled" : ""}>Move earlier</button>
+    <button class="btn sm" data-move="1" ${i === S.tiles.length - 1 ? "disabled" : ""}>Move later</button>
+    <span style="flex:1"></span>
+    ${["lights", "timer", "printer", "air", "radar", "pcstats"].includes(t.type) ? "" : `<button class="btn sm" data-test>Test</button>`}
+    <button class="btn sm danger" data-remove>${confirm ? "Sure? Remove" : "Remove"}</button>
+  </div>`;
+}
+function saveTiles(list, msg) {
+  S.tiles = list; render();
+  return act("tiles", {tiles: list.map(t => { const o = {...t}; delete o._live; return o; })}, msg);
+}
+function patchTile(i, patch) {
+  const list = S.tiles.map(t => ({...t}));
+  Object.assign(list[i], patch);
+  return saveTiles(list);
+}
+function moveTile(from, to) {
+  if (from === to) return;
+  const list = S.tiles.slice(); const [t] = list.splice(from, 1);
+  list.splice(to > from ? to - 1 : to, 0, t);
+  return saveTiles(list);
+}
+function wireTiles() {
+  const m = $("#main");
+  m.querySelectorAll("[data-add]").forEach(b => b.onclick = () => { ui.adding = true; ui.sel = null; render(); });
+  m.querySelectorAll("[data-page]").forEach(b => {
+    b.onclick = () => { ui.page = +b.dataset.page; render(); };
+    b.ondragover = e => { e.preventDefault(); b.classList.add("drop"); };
+    b.ondragleave = () => b.classList.remove("drop");
+    b.ondrop = e => {          // to the end of that page
+      e.preventDefault();
+      const from = +e.dataTransfer.getData("text/plain"), p = +b.dataset.page, lay = layout(S.tiles);
+      let to = S.tiles.length;
+      for (let i = 0; i < lay.length; i++) if (lay[i].page > p) { to = i; break; }
+      ui.page = p; moveTile(from, to);
+    };
+  });
+  m.querySelectorAll(".tile[data-i]").forEach(el => {
+    const i = +el.dataset.i;
+    el.onclick = () => { ui.sel = S.tiles[i].id; ui.adding = false; ui.confirm = null; render(); };
+    el.ondragstart = e => { e.dataTransfer.setData("text/plain", i); el.classList.add("drag"); };
+    el.ondragend = () => el.classList.remove("drag");
+    el.ondragover = e => { e.preventDefault(); el.classList.add("over"); };
+    el.ondragleave = () => el.classList.remove("over");
+    el.ondrop = e => { e.preventDefault(); moveTile(+e.dataTransfer.getData("text/plain"), i); };
+  });
+  const cancel = $("[data-cancel]", m); if (cancel) cancel.onclick = () => { ui.adding = false; render(); };
+  m.querySelectorAll("[data-type]").forEach(b => b.onclick = async () => {
+    const typ = b.dataset.type;
+    const j = await act("tile/add", {type: typ}, "Tile added");
+    if (!j) return;
+    ui.adding = false; ui.sel = j.id;
+    const lay = layout(S.tiles); const k = S.tiles.findIndex(t => t.id === j.id); if (k >= 0) ui.page = lay[k].page;
+    render();
+    if (NEEDS_SETUP.includes(typ)) act("tile/settings", {id: j.id});
+  });
+  const i = S.tiles.findIndex(t => t.id === ui.sel);
+  if (i < 0) return;
+  const t = S.tiles[i];
+  m.querySelectorAll("input[data-k]").forEach(inp => {
+    inp.onchange = () => {
+      const k = inp.dataset.k; let v = inp.value;
+      if (k === "minutes") v = Math.max(1, Math.min(600, parseInt(v) || 25));
+      if (k === "color") v = v.toUpperCase();
+      patchTile(i, {[k]: v});
+    };
+  });
+  m.querySelectorAll("[data-icon]").forEach(b => b.onclick = () => patchTile(i, {icon: b.dataset.icon}));
+  m.querySelectorAll("[data-color]").forEach(b => b.onclick = () => patchTile(i, {color: b.dataset.color}));
+  const w = $("[data-wide]", m); if (w) w.onclick = () => patchTile(i, {wide: !t.wide});
+  const st = $("[data-settings]", m); if (st) st.onclick = () => act("tile/settings", {id: t.id});
+  m.querySelectorAll("[data-move]").forEach(b => b.onclick = () => {
+    const d = +b.dataset.move; const list = S.tiles.slice();
+    [list[i], list[i + d]] = [list[i + d], list[i]];
+    const lay = layout(list); ui.page = lay[i + d].page;
+    saveTiles(list);
+  });
+  const te = $("[data-test]", m); if (te) te.onclick = async () => {
+    try { const j = await api("tile/test", {id: t.id}); toast(j.msg || "Done"); } catch (e) { toast(e.message, true); }
+  };
+  const rm = $("[data-remove]", m); if (rm) rm.onclick = () => {
+    if (ui.confirm !== t.id) { ui.confirm = t.id; render(); return; }
+    ui.confirm = null; ui.sel = null;
+    saveTiles(S.tiles.filter(x => x.id !== t.id), "Tile removed");
+  };
+}
+
+// =====================================================================
+// Lights & schedules
+// =====================================================================
+const DAYS = ["S", "M", "T", "W", "T", "F", "S"], DAYN = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const SWC = {"Warm white": "#FFC56B", "Cool white": "#E8F0FF", "Red": "#FF5A5A", "Orange": "#FF9F43", "Yellow": "#FFE066",
+             "Green": "#5BE37D", "Blue": "#5B9BFF", "Purple": "#B48CFF"};
+function sunTimes() {          // [sunrise, sunset] in minutes, today, where this PC roughly is
+  if (!S.sun) return [390, 1080];
+  const [lat, lon] = S.sun, d = new Date();
+  const n = Math.floor((d - new Date(d.getFullYear(), 0, 0)) / 864e5), g = 2 * Math.PI / 365 * (n - 1);
+  const eq = 229.18 * (0.000075 + 0.001868 * Math.cos(g) - 0.032077 * Math.sin(g) - 0.014615 * Math.cos(2 * g) - 0.040849 * Math.sin(2 * g));
+  const dec = 0.006918 - 0.399912 * Math.cos(g) + 0.070257 * Math.sin(g) - 0.006758 * Math.cos(2 * g) + 0.000907 * Math.sin(2 * g) - 0.002697 * Math.cos(3 * g) + 0.00148 * Math.sin(3 * g);
+  const la = lat * Math.PI / 180;
+  const c = Math.cos(90.833 * Math.PI / 180) / (Math.cos(la) * Math.cos(dec)) - Math.tan(la) * Math.tan(dec);
+  if (c < -1 || c > 1) return [390, 1080];
+  const ha = Math.acos(c) * 180 / Math.PI, tz = -d.getTimezoneOffset();
+  return [720 - 4 * (lon + ha) - eq + tz, 720 - 4 * (lon - ha) - eq + tz];
+}
+function stepMin(st, sun) {
+  if ((st.when || "time") === "time") return +st.min || 0;
+  return (st.when === "sunrise" ? sun[0] : sun[1]) + (+st.offset || 0);
+}
+function stepWhen(st) {
+  if ((st.when || "time") === "time") return fmtMin(st.min || 0);
+  const o = +st.offset || 0, nm = st.when === "sunrise" ? "sunrise" : "sunset";
+  return o === 0 ? nm[0].toUpperCase() + nm.slice(1) : `${Math.abs(o)} min ${o < 0 ? "before" : "after"} ${nm}`;
+}
+function stepText(st) {
+  if (st.act === "off") return stepWhen(st) + " · off";
+  const x = [st.bri ? st.bri + "%" : "", st.color ? st.color.toLowerCase() : "", st.auto_off ? `off after ${st.auto_off} min` : ""].filter(Boolean);
+  return stepWhen(st) + " · on" + (x.length ? " (" + x.join(", ") + ")" : "");
+}
+function segments(sc, sun) {    // when the lights are on during the day
+  const ev = [];
+  for (const st of sc.steps || []) {
+    const m = ((stepMin(st, sun) % 1440) + 1440) % 1440;
+    if (st.act === "off") ev.push({m, on: false});
+    else {
+      ev.push({m, on: true, col: SWC[st.color] || "#FFD08A", lb: [st.bri ? st.bri + "%" : "", st.color || ""].filter(Boolean).join(" ") || "On"});
+      if (st.auto_off) ev.push({m: (m + +st.auto_off) % 1440, on: false, auto: true});
+    }
+  }
+  ev.sort((a, b) => a.m - b.m || (a.on ? 1 : -1));
+  if (!ev.length) return [];
+  let cur = null;                // what's on at midnight: the day's last event
+  for (const e of ev) cur = e.on ? e : null;
+  const out = []; let start = 0;
+  for (const e of ev) {
+    if (cur && e.m > start) out.push({a: start, b: e.m, col: cur.col, lb: cur.lb});
+    if (e.on) { cur = e; start = e.m; } else { cur = null; start = e.m; }
+  }
+  if (cur) out.push({a: start, b: 1440, col: cur.col, lb: cur.lb});
+  return out;
+}
+function renderLights() {
+  const sun = sunTimes(), now = new Date(), nowM = now.getHours() * 60 + now.getMinutes();
+  const scheds = S.schedules;
+  const cards = scheds.map((sc, i) => {
+    const segs = segments(sc, sun).map(g => `<div class="seg" style="left:${g.a / 14.4}%;width:${(g.b - g.a) / 14.4}%;background:${g.col}">${g.b - g.a > 70 ? esc(g.lb) : ""}</div>`).join("");
+    const days = sc.days || [0, 1, 2, 3, 4, 5, 6], open = ui.openSched === i;
+    return `<div class="card" style="display:flex;flex-direction:column;gap:14px;opacity:${sc.on === false ? .55 : 1}">
+      <div class="row" style="justify-content:space-between">
+        <div style="display:flex;flex-direction:column;gap:8px;min-width:0">
+          <input class="t" data-sn="${i}" value="${esc(sc.name || "Lights")}" aria-label="Schedule name" style="font-weight:600;max-width:260px">
+          <div class="days">${DAYS.map((d, k) => `<button data-day="${i}:${k}" class="${days.includes(k) ? "on" : ""}" aria-label="${DAYN[k]}" aria-pressed="${days.includes(k)}">${d}</button>`).join("")}</div>
+        </div>
+        <div class="row"><button class="btn sm" data-open="${i}">${open ? "Done" : "Edit steps"}</button>
+        <button class="sw${sc.on === false ? "" : " on"}" data-son="${i}" aria-label="Schedule on or off"></button></div>
+      </div>
+      <div class="tl">${[6, 12, 18].map(h => `<div class="tick" style="left:${h / .24}%"></div>`).join("")}${segs}<div class="now" style="left:${nowM / 14.4}%"></div></div>
+      <div class="hours"><span>12a</span><span>6a</span><span>12p</span><span>6p</span><span>12a</span></div>
+      ${open ? stepEditor(sc, i) : `<div class="chips">${(sc.steps || []).slice().sort((a, b) => stepMin(a, sun) - stepMin(b, sun)).map(st => `<span class="chip">${esc(stepText(st))}</span>`).join("")}</div>`}
+      ${open ? `<div class="row"><span style="flex:1"></span><button class="btn sm danger" data-sdel="${i}">${ui.confirm === "s" + i ? "Sure? Remove" : "Remove schedule"}</button></div>` : ""}
+    </div>`;
+  }).join("");
+  $("#main").innerHTML = `
+  <div class="head"><div><h1>Lights &amp; schedules</h1><p class="sub">Your Govee lights. The screen runs the schedules itself, so they work with this PC off.</p></div>
+  <button class="btn pri" data-snew ${scheds.length >= 8 ? "disabled" : ""}>+ New schedule</button></div>
+  <div class="card row" style="justify-content:space-between">
+    <div><h2>All lights</h2><div class="hint">Sunrise ${fmtMin(sun[0])}, sunset ${fmtMin(sun[1])} today${S.sun ? "" : " (rough guess)"}</div></div>
+    <div class="row"><label class="hint" for="bri">Brightness</label><input id="bri" type="range" min="1" max="100" value="${ui.bri || 80}" style="accent-color:var(--accent)">
+    <button class="btn" data-lon>Turn on</button><button class="btn" data-loff>Turn off</button></div>
+  </div>
+  <div style="display:flex;flex-direction:column;gap:14px">
+  <h2>Schedules</h2>
+  ${cards || `<div class="empty">No schedules yet. Add one to turn the lights on and off by themselves.</div>`}
+  <p class="hint" style="margin:0">A step sets the lights on or off; it never toggles them. On the screen's Lights panel, tap the bottom line to pause or resume all schedules. Up to 8 schedules, 10 steps each.</p>
+  </div>`;
+  wireLights();
+}
+function stepEditor(sc, i) {
+  const sorted = (sc.steps || []);
+  const sel = (k, opts, v) => `<select class="t" data-st="${k}">${opts.map(([val, lab]) => `<option value="${esc(val)}"${String(v) === String(val) ? " selected" : ""}>${esc(lab)}</option>`).join("")}</select>`;
+  return `<div class="steps">${sorted.map((st, j) => {
+    const when = st.when || "time", on = st.act !== "off";
+    const tm = String(Math.floor((st.min || 0) / 60)).padStart(2, "0") + ":" + String((st.min || 0) % 60).padStart(2, "0");
+    return `<div class="step" data-j="${j}">
+      ${sel("when", [["time", "At"], ["sunrise", "Sunrise"], ["sunset", "Sunset"]], when)}
+      ${when === "time" ? `<input class="t" type="time" data-st="min" value="${tm}" aria-label="Time">`
+                        : `<input class="t" type="number" min="-300" max="300" step="5" data-st="offset" value="${+st.offset || 0}" style="width:80px" aria-label="Minutes before (-) or after (+)"><span class="hint">min (− before, + after)</span>`}
+      ${sel("act", [["on", "Turn on"], ["off", "Turn off"]], on ? "on" : "off")}
+      ${on ? `<input class="t" type="number" min="1" max="100" placeholder="Bright %" data-st="bri" value="${st.bri || ""}" style="width:96px" aria-label="Brightness %">
+      ${sel("color", [["", "Keep colour"]].concat(S.swatches.map(s => [s, s])), st.color || "")}
+      <input class="t" type="number" min="0" max="1440" step="15" placeholder="Off after (min)" data-st="auto_off" value="${st.auto_off || ""}" style="width:130px" aria-label="Turn off again after minutes">` : ""}
+      <span style="flex:1"></span><button class="btn sm danger" data-stdel="${j}" aria-label="Remove step">Remove</button>
+    </div>`; }).join("")}
+    <div><button class="btn sm" data-stadd ${sorted.length >= 10 ? "disabled" : ""}>+ Add step</button></div></div>`;
+}
+let schedT = 0;
+function saveScheds(list, now) {
+  S.schedules = list;
+  clearTimeout(schedT);
+  const send = () => act("schedules", {schedules: list});
+  if (now) { render(); return send(); }
+  schedT = setTimeout(send, 500);
+}
+function wireLights() {
+  const m = $("#main"), L = () => S.schedules.map(x => JSON.parse(JSON.stringify(x)));
+  const bri = $("#bri", m); bri.oninput = () => ui.bri = +bri.value;
+  $("[data-lon]", m).onclick = () => act("lights", {on: true, bri: +bri.value}, "Lights on");
+  $("[data-loff]", m).onclick = () => act("lights", {on: false}, "Lights off");
+  const nw = $("[data-snew]", m); if (nw) nw.onclick = () => {
+    const l = L(); l.push({name: "Lights", on: true, days: [0, 1, 2, 3, 4, 5, 6],
+      steps: [{when: "time", min: 390, act: "on"}, {when: "time", min: 450, act: "off"}, {when: "sunset", offset: -20, act: "on"}]});
+    ui.openSched = l.length - 1; saveScheds(l, true);
+  };
+  m.querySelectorAll("[data-sn]").forEach(inp => inp.onchange = () => { const l = L(); l[+inp.dataset.sn].name = inp.value.trim() || "Lights"; saveScheds(l, true); });
+  m.querySelectorAll("[data-day]").forEach(b => b.onclick = () => {
+    const [i, k] = b.dataset.day.split(":").map(Number), l = L();
+    const d = new Set(l[i].days || [0, 1, 2, 3, 4, 5, 6]); d.has(k) ? d.delete(k) : d.add(k);
+    if (!d.size) { toast("Keep at least one day", true); return; }
+    l[i].days = [...d].sort(); saveScheds(l, true);
+  });
+  m.querySelectorAll("[data-son]").forEach(b => b.onclick = () => { const l = L(), i = +b.dataset.son; l[i].on = l[i].on === false; saveScheds(l, true); });
+  m.querySelectorAll("[data-open]").forEach(b => b.onclick = () => { const i = +b.dataset.open; ui.openSched = ui.openSched === i ? -1 : i; ui.confirm = null; render(); });
+  m.querySelectorAll("[data-sdel]").forEach(b => b.onclick = () => {
+    const i = +b.dataset.sdel;
+    if (ui.confirm !== "s" + i) { ui.confirm = "s" + i; render(); return; }
+    ui.confirm = null; ui.openSched = -1; const l = L(); l.splice(i, 1); saveScheds(l, true);
+  });
+  const i = ui.openSched; if (i < 0 || !S.schedules[i]) return;
+  m.querySelectorAll(".step").forEach(row => {
+    const j = +row.dataset.j;
+    row.querySelectorAll("[data-st]").forEach(inp => inp.onchange = () => {
+      const l = L(), st = l[i].steps[j], k = inp.dataset.st, v = inp.value;
+      if (k === "when") { st.when = v; if (v === "time") { st.min = st.min ?? 1050; delete st.offset; } else { st.offset = st.offset || 0; delete st.min; } }
+      else if (k === "min") { const [h, mm] = v.split(":").map(Number); if (!isNaN(h)) st.min = h * 60 + (mm || 0); }
+      else if (k === "act") { st.act = v; if (v === "off") { delete st.bri; delete st.color; delete st.auto_off; } }
+      else if (k === "color") { if (v) st.color = v; else delete st.color; }
+      else { const n = parseInt(v); if (n) st[k] = n; else delete st[k]; }
+      saveScheds(l, k === "when" || k === "act");
+      if (!(k === "when" || k === "act")) render();
+    });
+  });
+  m.querySelectorAll("[data-stdel]").forEach(b => b.onclick = () => {
+    const l = L(); if (l[i].steps.length <= 1) { toast("A schedule needs at least one step", true); return; }
+    l[i].steps.splice(+b.dataset.stdel, 1); saveScheds(l, true);
+  });
+  const add = $("[data-stadd]", m); if (add) add.onclick = () => { const l = L(); l[i].steps.push({when: "time", min: 1080, act: "on"}); saveScheds(l, true); };
+}
+
+// =====================================================================
+// Filament
+// =====================================================================
+function renderFilament() {
+  const sp = S.spools, low = S.low_g, pn = Object.fromEntries(S.printers.map(p => [p.id, p.label]));
+  const mats = [...new Set(sp.map(s => s.material).filter(Boolean))].sort();
+  const filters = ["All", ...mats, "Low"];
+  if (!filters.includes(ui.fFilter)) ui.fFilter = "All";
+  const shown = sp.filter(s => ui.fFilter === "All" || (ui.fFilter === "Low" ? s.left < low : s.material === ui.fFilter));
+  const loaded = sp.filter(s => s.printer && pn[s.printer]);
+  const lowN = sp.filter(s => s.left < low).length;
+  const cards = shown.map(s => {
+    const isLow = s.left < low, pct = Math.max(0, Math.min(100, (s.left / (s.start || 1000)) * 100));
+    const where = s.printer && pn[s.printer] ? "On " + pn[s.printer] : (s.where || "Shelf");
+    return `<button class="card spool${isLow ? " low" : ""}${ui.spool && ui.spool.id === s.id ? " sel" : ""}" data-sp="${esc(s.id)}">
+      <div class="row" style="flex-wrap:nowrap"><span class="reel" style="background:${esc(s.hex || "#888")}"></span>
+      <div style="min-width:0"><div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(s.color || s.material || "Spool")}</div>
+      <div class="hint">${esc([s.material, s.brand].filter(Boolean).join(" · "))}</div></div></div>
+      <div style="display:flex;flex-direction:column;gap:6px;width:100%"><div class="bar"><i style="width:${pct}%;background:${isLow ? "var(--warn)" : "var(--accent)"}"></i></div>
+      <div class="row" style="justify-content:space-between;font-size:12px"><span style="font-weight:600;color:${isLow ? "var(--warn)" : "var(--text)"}">${Math.round(s.left)} g left${s.warn ? " · won't last this print!" : ""}</span><span style="color:#8E929E">${esc(where)}</span></div></div>
+    </button>`;
+  }).join("");
+  $("#main").innerHTML = `
+  <div class="head"><div><h1>Filament</h1><p class="sub">Spools count down by themselves on Klipper printers. Others you update by hand.</p></div>
+  <div class="row"><button class="btn" data-mats>Materials...</button><button class="btn pri" data-spnew>+ Add spool</button></div></div>
+  <div class="fw"><div class="list">
+    <div class="stats">
+      <div class="card"><div class="hint">Loaded now</div><div style="font-size:17px;font-weight:600;margin-top:3px">${loaded.length ? esc(loaded.map(s => pn[s.printer] + ": " + (s.color || s.material)).join(", ")) : "Nothing loaded"}</div></div>
+      <div class="card"><div class="hint">Spools</div><div style="font-size:17px;font-weight:600;margin-top:3px">${sp.length} spool${sp.length === 1 ? "" : "s"}${lowN ? ` · <span style="color:var(--warn)">${lowN} low</span>` : ""}</div></div>
+    </div>
+    <div class="pages" role="group" aria-label="Filter">${filters.map(f => `<button class="pill${f === ui.fFilter ? " on" : ""}" data-ff="${esc(f)}">${esc(f)}</button>`).join("")}</div>
+    ${cards ? `<div class="spools">${cards}</div>` : `<div class="empty">${sp.length ? "None match." : "No spools yet. Add the ones you have."}</div>`}
+  </div>
+  ${ui.spool ? `<section class="card panel" aria-label="Spool">${spoolPanel(ui.spool, pn)}</section>` : ""}
+  </div>`;
+  wireFilament();
+}
+function spoolPanel(s, pn) {
+  const mats = Object.keys(S.materials);
+  const isNew = !S.spools.some(x => x.id === s.id);
+  const m = S.materials[s.material] || null;
+  return `<div class="row" style="justify-content:space-between"><h2>${isNew ? "New spool" : esc(s.color || s.material || "Spool")}</h2><button class="btn sm" data-spclose>Close</button></div>
+  <div class="grid2">
+    <label class="f">Material<input class="t" list="mats" data-f="material" value="${esc(s.material || "PLA")}"><datalist id="mats">${mats.map(x => `<option value="${esc(x)}">`).join("")}</datalist></label>
+    <label class="f">Colour name<input class="t" data-f="color" value="${esc(s.color || "")}" placeholder="Matte Black"></label>
+    <label class="f">Brand<input class="t" data-f="brand" value="${esc(s.brand || "")}"></label>
+    <label class="f">Colour<input class="t" type="color" data-f="hex" value="${esc(s.hex || "#E0E0E0")}" style="padding:2px 4px"></label>
+    <label class="f">Full spool (g)<input class="t" type="number" min="1" data-f="start" value="${esc(s.start ?? 1000)}"></label>
+    <label class="f">Left (g)<input class="t" type="number" min="0" step="1" data-f="left" value="${esc(s.left ?? 1000)}"></label>
+  </div>
+  <label class="f">On printer<select class="t" data-f="printer"><option value="">Not loaded</option>${S.printers.map(p => `<option value="${esc(p.id)}"${p.id === s.printer ? " selected" : ""}>${esc(p.label)}</option>`).join("")}</select></label>
+  <label class="f">Where it's kept<input class="t" data-f="where" value="${esc(s.where || "")}" placeholder="Shelf, dry box..."></label>
+  ${m ? `<p class="hint" style="margin:0">${esc(s.material)}: nozzle ${m.nozzle}°C, bed ${m.bed}°C, dry ${m.dry_c}°C for ${m.dry_h} h${m.notes ? ". " + esc(m.notes) : ""}${s.dried ? `. Last dried ${new Date(s.dried * 1000).toLocaleDateString()}` : ""}</p>` : ""}
+  <button class="btn pri" data-spsave>${isNew ? "Add spool" : "Save"}</button>
+  ${isNew ? "" : `<div class="row"><input class="t" type="number" id="usedg" placeholder="Grams used" style="width:120px" aria-label="Grams used">
+    <button class="btn sm" data-used>Take off</button><span style="flex:1"></span>
+    <button class="btn sm" data-dried>Dried today</button><button class="btn sm danger" data-sprm>${ui.confirm === s.id ? "Sure? Remove" : "Remove"}</button></div>
+    <p class="hint" style="margin:-6px 0 0">Take off grams used on another printer or a failed print. A minus number adds some back.</p>`}`;
+}
+function readSpool() {
+  const s = {...ui.spool};
+  $("#main").querySelectorAll("[data-f]").forEach(el => s[el.dataset.f] = el.value);
+  s.start = +s.start; s.left = +s.left; return s;
+}
+function wireFilament() {
+  const m = $("#main");
+  m.querySelectorAll("[data-ff]").forEach(b => b.onclick = () => { ui.fFilter = b.dataset.ff; render(); });
+  m.querySelectorAll("[data-sp]").forEach(b => b.onclick = () => { ui.spool = {...S.spools.find(x => x.id === b.dataset.sp)}; ui.confirm = null; render(); });
+  $("[data-spnew]", m).onclick = () => { ui.spool = {id: "", material: "PLA", color: "", hex: "#E0E0E0", start: 1000, left: 1000, printer: ""}; render(); };
+  $("[data-mats]", m).onclick = () => act("materials", {});
+  if (!ui.spool) return;
+  m.querySelectorAll("[data-f]").forEach(el => el.oninput = () => { ui.spool = readSpool(); });
+  $("[data-spclose]", m).onclick = () => { ui.spool = null; render(); };
+  $("[data-spsave]", m).onclick = async () => {
+    const s = readSpool(); if (!s.id) delete s.id;
+    const j = await act("spool/save", {spool: s}, "Saved");
+    if (j) ui.spool = {...S.spools.find(x => x.id === j.id)}; render();
+  };
+  const id = ui.spool.id;
+  const u = $("[data-used]", m); if (u) u.onclick = async () => {
+    const g = parseFloat($("#usedg").value); if (isNaN(g)) { toast("Type the grams used", true); return; }
+    await act("spool/used", {id, g}, "Updated"); ui.spool = {...S.spools.find(x => x.id === id)}; render();
+  };
+  const d = $("[data-dried]", m); if (d) d.onclick = async () => { await act("spool/dried", {id}, "Marked as dried today"); ui.spool = {...S.spools.find(x => x.id === id)}; render(); };
+  const r = $("[data-sprm]", m); if (r) r.onclick = async () => {
+    if (ui.confirm !== id) { ui.confirm = id; render(); return; }
+    ui.confirm = null; ui.spool = null; await act("spool/remove", {id}, "Spool removed");
+  };
+}
+
+// ---------------- start ----------------
+go();
+refresh(true);
+setInterval(() => refresh(false), 2000);
+setInterval(() => { const c = $(".scr .top span:last-child"); if (c) c.textContent = clock(); }, 15000);
+</script>
+</body>
+</html>

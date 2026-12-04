@@ -45,6 +45,7 @@ TYPES = {
     "printer":   ("3D printer (Klipper: SV08, U1...)", "Printer", "cube", "#F2994A"),
     "pcstats":   ("PC stats (CPU, GPU, RAM)", "PC", "chip", "#76B900"),
     "air":       ("Air quality (VOC meter)", "Air", "wave", "#30D158"),
+    "filament":  ("Filament spools (opens the list on this PC)", "Filament", "cube", "#FF9F0A"),
 }
 STEP_TYPES = ["open", "keys", "text", "media", "playlist", "powerplan", "command", "xm4", "lights", "plug", "roku",
               "wait"]
@@ -160,6 +161,11 @@ def _live(t):
         return on, False, sub2, ""
     if typ == "printer":
         return False, False, t.get("host", ""), ""
+    if typ == "filament":
+        sp = spools()
+        low = [x for x in sp if x.get("left", 0) < LOW_G]
+        sub2 = f"{len(sp)} spool{'' if len(sp) == 1 else 's'}" + (f", {len(low)} low" if low else "")
+        return bool(low), False, sub2, (str(len(low)) if low else "")
     if typ in ("pcstats", "air"):
         return False, False, "", ""
     if not sub:
@@ -203,6 +209,12 @@ def payload():
             item["min"] = int(t.get("minutes", 25) or 25)
         if typ == "printer":
             item["ip"] = (t.get("host") or "").strip()[:30]
+            sp = spool_on(t.get("id"))
+            if sp:
+                item["fs"] = fold(spool_name(sp))[:21]
+                item["fg"] = max(0, int(sp.get("left", 0)))
+                item["fc"] = color565(sp.get("hex") or "#888888")
+                item["fw"] = 1 if sp.get("warn") else 0
         if typ == "air":                         # the screen asks the meter itself
             item["ip"] = hub.resolve(t.get("host") or "voc-meter.local")[:30]
         out.append(item)
@@ -423,6 +435,9 @@ def run_hold(tid):
 def run_action(a, top=False):
     typ = a.get("type")
     label = a.get("label") or ""
+    if typ == "filament":
+        ui.call(lambda: _FilamentWindow(None))
+        return True, "Filament list opened on the PC"
     if typ == "open":
         path = (a.get("path") or "").strip()
         if not path:
@@ -1594,6 +1609,481 @@ class _StepDialog:
 
 
 # =====================================================================
+# Filament: a list of spools, what each printer has loaded, and how much is left
+# =====================================================================
+LOW_G = 100                       # a spool counts as running low under this many grams
+MATERIALS = {                     # defaults; editable in the Filament window
+    "PLA":  {"nozzle": 210, "bed": 60, "dry_c": 50, "dry_h": 4, "density": 1.24, "wet": False, "notes": ""},
+    "PETG": {"nozzle": 240, "bed": 80, "dry_c": 65, "dry_h": 4, "density": 1.27, "wet": True, "notes": ""},
+    "ABS":  {"nozzle": 250, "bed": 100, "dry_c": 80, "dry_h": 4, "density": 1.04, "wet": False,
+             "notes": "Print enclosed, ventilate"},
+    "ASA":  {"nozzle": 255, "bed": 100, "dry_c": 80, "dry_h": 4, "density": 1.07, "wet": False,
+             "notes": "Print enclosed, ventilate"},
+    "TPU":  {"nozzle": 225, "bed": 45, "dry_c": 55, "dry_h": 6, "density": 1.21, "wet": True, "notes": "Print slow"},
+    "PA":   {"nozzle": 260, "bed": 90, "dry_c": 80, "dry_h": 12, "density": 1.14, "wet": True,
+             "notes": "Nylon: dry before every print"},
+    "PC":   {"nozzle": 270, "bed": 110, "dry_c": 80, "dry_h": 8, "density": 1.20, "wet": True, "notes": ""},
+}
+DRY_DAYS = 14                      # moisture-sensitive spools: remind to dry after this long
+
+
+def _fil():
+    with _cfg_lock:
+        f = _cfg.setdefault("filament", {})
+        f.setdefault("spools", [])
+        mats = f.setdefault("materials", {})
+        for k, v in MATERIALS.items():
+            mats.setdefault(k, dict(v))
+        return f
+
+
+def spools():
+    _fil()
+    with _cfg_lock:
+        return [dict(x) for x in _cfg["filament"]["spools"]]
+
+
+def materials():
+    _fil()
+    with _cfg_lock:
+        return {k: dict(v) for k, v in _cfg["filament"]["materials"].items()}
+
+
+def set_spools(lst):
+    _fil()
+    with _cfg_lock:
+        _cfg["filament"]["spools"] = lst
+    save()
+
+
+def set_materials(m):
+    _fil()
+    with _cfg_lock:
+        _cfg["filament"]["materials"] = m
+    save()
+
+
+def spool_name(sp):
+    return " ".join(x for x in (sp.get("material", ""), sp.get("color", "")) if x) or "Spool"
+
+
+def spool_on(tile_id):
+    if not tile_id:
+        return None
+    for sp in spools():
+        if sp.get("printer") == tile_id:
+            return sp
+    return None
+
+
+def _mr_get(host, path, timeout=4):
+    import urllib.request
+    with urllib.request.urlopen(f"http://{host}{path}", timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def _grams(job, density):
+    used = float(job.get("filament_used") or 0)            # mm
+    md = job.get("metadata") or {}
+    wt, tot = float(md.get("filament_weight_total") or 0), float(md.get("filament_total") or 0)
+    if wt > 0 and tot > 0:
+        return used * wt / tot
+    return used * 2.405e-3 * density                       # 1.75 mm filament: grams per mm x density
+
+
+def filament_thread():
+    """Every minute: take what finished prints used off their printer's spool, and check the
+    running print has enough filament left on the spool."""
+    time.sleep(20)
+    while True:
+        try:
+            _filament_pass()
+        except Exception as e:
+            print("filament:", e)
+        time.sleep(60)
+
+
+def _filament_pass():
+    printers = {t.get("id"): (t.get("host") or "").strip() for t in tiles() if t.get("type") == "printer"}
+    lst = spools()
+    mats = materials()
+    changed = False
+    for sp in lst:
+        host = printers.get(sp.get("printer"))
+        if not host:
+            if sp.get("warn"):
+                sp["warn"] = False
+                changed = True
+            continue
+        dens = float(mats.get(sp.get("material", ""), {}).get("density", 1.24) or 1.24)
+        # finished prints since the spool went on
+        try:
+            jobs = _mr_get(host, "/server/history/list?limit=10&order=desc").get("result", {}).get("jobs", [])
+        except Exception:
+            continue
+        counted = sp.setdefault("counted", [])
+        for job in jobs:
+            jid = str(job.get("job_id", ""))
+            if not jid or jid in counted or job.get("status") == "in_progress":
+                continue
+            if float(job.get("end_time") or 0) < float(sp.get("since", 0)):
+                continue
+            g = _grams(job, dens)
+            counted.append(jid)
+            del counted[:-60]
+            if g > 0.5:
+                sp["left"] = round(max(0.0, float(sp.get("left", 0)) - g), 1)
+                hist = sp.setdefault("history", [])
+                hist.append({"file": (job.get("filename") or "")[-60:], "g": round(g, 1),
+                             "when": int(job.get("end_time") or time.time())})
+                del hist[:-30]
+            changed = True
+        # the print running now: will the spool last?
+        warn = False
+        try:
+            ps = _mr_get(host, "/printer/objects/query?print_stats").get("result", {}).get("status", {}) \
+                .get("print_stats", {})
+            if ps.get("state") in ("printing", "paused") and ps.get("filename"):
+                if sp.get("need_file") != ps["filename"]:
+                    md = _mr_get(host, "/server/files/metadata?filename=" +
+                                 __import__("urllib.parse").parse.quote(ps["filename"])).get("result", {})
+                    sp["need_file"] = ps["filename"]
+                    sp["need_g"] = float(md.get("filament_weight_total") or 0)
+                    changed = True
+                used_g = float(ps.get("filament_used") or 0) * 2.405e-3 * dens
+                warn = sp.get("need_g", 0) > 0 and sp["need_g"] - used_g > float(sp.get("left", 0))
+        except Exception:
+            warn = bool(sp.get("warn"))
+        if warn != bool(sp.get("warn")):
+            sp["warn"] = warn
+            changed = True
+    if changed:
+        with _cfg_lock:                    # keep edits made in the window meanwhile (matched by id)
+            cur = {x.get("id"): x for x in _cfg.get("filament", {}).get("spools", [])}
+            for sp in lst:
+                c = cur.get(sp.get("id"))
+                if c is not None:
+                    for k in ("left", "counted", "history", "warn", "need_file", "need_g"):
+                        if k in sp:
+                            c[k] = sp[k]
+        save()
+
+
+class _FilamentWindow:
+    _open = None
+
+    def __init__(self, parent):
+        import tkinter as tk
+        from tkinter import ttk
+        if _FilamentWindow._open is not None:
+            try:
+                _FilamentWindow._open.win.lift()
+                _FilamentWindow._open.win.focus_force()
+                return
+            except Exception:
+                pass
+        _FilamentWindow._open = self
+        self.tk, self.ttk = tk, ttk
+        w = self.win = tk.Toplevel(parent or ui.root)
+        w.title("DeskCYD - Filament")
+        w.geometry("760x440")
+        w.minsize(620, 340)
+        w.protocol("WM_DELETE_WINDOW", self.close)
+        tk.Label(w, text="Your spools. Put one on a printer and the screen takes off what each print uses, "
+                         "warns you before a print that won't fit on the spool, and shows what's left.",
+                 anchor="w", justify="left", wraplength=730).pack(fill="x", padx=12, pady=(12, 6))
+        body = tk.Frame(w)
+        body.pack(fill="both", expand=True, padx=12)
+        cols = ("spool", "left", "on", "dried", "brand")
+        self.tv = ttk.Treeview(body, columns=cols, show="headings", selectmode="browse")
+        for c, txt, wd in (("spool", "Spool", 180), ("left", "Left", 80), ("on", "On", 130),
+                           ("dried", "Dried", 110), ("brand", "Brand / where", 160)):
+            self.tv.heading(c, text=txt)
+            self.tv.column(c, width=wd, anchor="w")
+        self.tv.pack(side="left", fill="both", expand=True)
+        self.tv.bind("<Double-Button-1>", lambda e: self.edit())
+        b = tk.Frame(body)
+        b.pack(side="left", fill="y", padx=(10, 0))
+        for text, fn in (("Add...", self.add), ("Edit...", self.edit), ("Used some...", self.used),
+                         ("Dried today", self.dried), ("Remove", self.remove), ("Materials...", self.mats)):
+            ttk.Button(b, text=text, command=fn, width=14).pack(pady=3)
+        foot = tk.Frame(w)
+        foot.pack(fill="x", padx=12, pady=10)
+        self.note = tk.Label(foot, text="", fg="#666")
+        self.note.pack(side="left")
+        ttk.Button(foot, text="Close", command=self.close).pack(side="right")
+        self.reload()
+        w.lift()
+        w.focus_force()
+
+    def close(self):
+        _FilamentWindow._open = None
+        self.win.destroy()
+
+    def _printer_names(self):
+        return {t.get("id"): t.get("label") or "Printer" for t in tiles() if t.get("type") == "printer"}
+
+    def reload(self, sel=None):
+        self.items = spools()
+        pn = self._printer_names()
+        mats = materials()
+        self.tv.delete(*self.tv.get_children())
+        low = 0
+        for i, sp in enumerate(self.items):
+            left = float(sp.get("left", 0))
+            low += left < LOW_G
+            d = sp.get("dried")
+            if d:
+                days = int((time.time() - d) / 86400)
+                dried = "today" if days == 0 else f"{days} day{'' if days == 1 else 's'} ago"
+                if days > DRY_DAYS and mats.get(sp.get("material"), {}).get("wet"):
+                    dried += "  (dry it)"
+            else:
+                dried = "(dry it)" if mats.get(sp.get("material"), {}).get("wet") else ""
+            on = pn.get(sp.get("printer"), "") + ("  (won't last!)" if sp.get("warn") else "")
+            where = " / ".join(x for x in (sp.get("brand", ""), sp.get("where", "")) if x)
+            self.tv.insert("", "end", iid=str(i), values=(spool_name(sp), f"{left:.0f} g" + ("  low" if left < LOW_G else ""),
+                                                         on, dried, where))
+        self.note.config(text=f"{len(self.items)} spools" + (f", {low} running low" if low else ""))
+        if sel is not None and 0 <= sel < len(self.items):
+            self.tv.selection_set(str(sel))
+            self.tv.see(str(sel))
+
+    def _sel(self):
+        s = self.tv.selection()
+        return int(s[0]) if s else None
+
+    def add(self):
+        _SpoolDialog(self, None)
+
+    def edit(self):
+        i = self._sel()
+        if i is not None:
+            _SpoolDialog(self, i)
+
+    def saved(self, sp, index):
+        lst = spools()
+        if sp.get("printer"):                              # one spool per printer
+            for o in lst:
+                if o.get("printer") == sp["printer"] and o.get("id") != sp.get("id"):
+                    o["printer"] = ""
+        ids = [x.get("id") for x in lst]
+        if sp.get("id") in ids:
+            lst[ids.index(sp["id"])] = sp
+            index = ids.index(sp["id"])
+        else:
+            lst.append(sp)
+            index = len(lst) - 1
+        set_spools(lst)
+        self.reload(index)
+
+    def used(self):
+        i = self._sel()
+        if i is None:
+            return
+        from tkinter import simpledialog
+        g = simpledialog.askfloat("Used some", "How many grams did you use (a print on another printer, a failed "
+                                  "print...)? Use a minus number to add some back.", parent=self.win)
+        if g is None:
+            return
+        lst = spools()
+        lst[i]["left"] = round(max(0.0, float(lst[i].get("left", 0)) - g), 1)
+        set_spools(lst)
+        self.reload(i)
+
+    def dried(self):
+        i = self._sel()
+        if i is None:
+            return
+        lst = spools()
+        lst[i]["dried"] = int(time.time())
+        set_spools(lst)
+        self.reload(i)
+
+    def remove(self):
+        i = self._sel()
+        if i is None:
+            return
+        from tkinter import messagebox
+        if messagebox.askyesno("Remove spool", f"Remove {spool_name(self.items[i])}?", parent=self.win):
+            lst = spools()
+            del lst[i]
+            set_spools(lst)
+            self.reload(min(i, len(lst) - 1))
+
+    def mats(self):
+        _MaterialsDialog(self)
+
+
+class _SpoolDialog:
+    def __init__(self, owner, index):
+        import tkinter as tk
+        from tkinter import ttk, colorchooser
+        self.tk, self.ttk, self.owner, self.index, self.cc = tk, ttk, owner, index, colorchooser
+        sp = dict(owner.items[index]) if index is not None else {"id": new_id(), "material": "PLA", "color": "",
+                                                                 "hex": "#E0E0E0", "start": 1000, "left": 1000}
+        self.sp = sp
+        w = self.win = tk.Toplevel(owner.win)
+        w.title("Spool")
+        w.transient(owner.win)
+        w.grab_set()
+        w.resizable(False, False)
+
+        def row(text):
+            f = tk.Frame(w)
+            f.pack(fill="x", padx=14, pady=4)
+            tk.Label(f, text=text, width=16, anchor="w").pack(side="left")
+            return f
+        f = row("Material")
+        self.mat = tk.StringVar(value=sp.get("material", "PLA"))
+        ttk.Combobox(f, textvariable=self.mat, values=list(materials()), width=12).pack(side="left")
+        f = row("Colour name")
+        self.col = tk.StringVar(value=sp.get("color", ""))
+        ttk.Entry(f, textvariable=self.col, width=18).pack(side="left")
+        self.hex = sp.get("hex", "#E0E0E0")
+        self.sw = tk.Button(f, width=3, bg=self.hex, activebackground=self.hex, command=self.pick)
+        self.sw.pack(side="left", padx=8)
+        f = row("Brand")
+        self.brand = tk.StringVar(value=sp.get("brand", ""))
+        ttk.Entry(f, textvariable=self.brand, width=24).pack(side="left")
+        f = row("Full spool (g)")
+        self.start = tk.StringVar(value=str(int(sp.get("start", 1000))))
+        ttk.Entry(f, textvariable=self.start, width=8).pack(side="left")
+        f = row("Left now (g)")
+        self.left = tk.StringVar(value=str(round(float(sp.get("left", 1000)))))
+        ttk.Entry(f, textvariable=self.left, width=8).pack(side="left")
+        tk.Label(f, text="(weigh it minus the empty spool, or guess)", fg="#666").pack(side="left", padx=6)
+        f = row("On printer")
+        self.pn = {"(on the shelf)": ""}
+        for tid, name in owner._printer_names().items():
+            self.pn[name] = tid
+        cur = next((k for k, v in self.pn.items() if v == sp.get("printer", "")), "(on the shelf)")
+        self.on = tk.StringVar(value=cur)
+        ttk.Combobox(f, textvariable=self.on, values=list(self.pn), state="readonly", width=20).pack(side="left")
+        f = row("Kept where")
+        self.where = tk.StringVar(value=sp.get("where", ""))
+        ttk.Entry(f, textvariable=self.where, width=24).pack(side="left")
+        tk.Label(w, text="Only Klipper printers (SV08, U1...) count prints automatically. For the others, use "
+                         "\"Used some...\".", fg="#666", wraplength=400, justify="left").pack(fill="x", padx=14)
+        bot = tk.Frame(w)
+        bot.pack(fill="x", padx=14, pady=12)
+        ttk.Button(bot, text="Save", command=self.ok).pack(side="right")
+        ttk.Button(bot, text="Cancel", command=w.destroy).pack(side="right", padx=6)
+
+    def pick(self):
+        c = self.cc.askcolor(color=self.hex, parent=self.win)
+        if c and c[1]:
+            self.hex = c[1].upper()
+            self.sw.config(bg=self.hex, activebackground=self.hex)
+
+    def ok(self):
+        from tkinter import messagebox
+        try:
+            start = max(1, int(float(self.start.get())))
+            left = max(0.0, float(self.left.get()))
+        except ValueError:
+            messagebox.showwarning("Spool", "Type the grams as numbers.", parent=self.win)
+            return
+        sp = dict(self.sp)
+        printer = self.pn.get(self.on.get(), "")
+        if printer and printer != sp.get("printer"):
+            sp["since"] = time.time()          # count prints from now on
+            sp["counted"] = []
+        sp.update({"material": self.mat.get().strip().upper() or "PLA", "color": self.col.get().strip(),
+                   "hex": self.hex, "brand": self.brand.get().strip(), "start": start, "left": round(left, 1),
+                   "printer": printer, "where": self.where.get().strip()})
+        if not printer:
+            sp["warn"] = False
+        self.win.destroy()
+        self.owner.saved(sp, self.index)
+
+
+class _MaterialsDialog:
+    FIELDS = (("nozzle", "Nozzle (C)"), ("bed", "Bed (C)"), ("dry_c", "Dry at (C)"), ("dry_h", "Dry for (hours)"),
+              ("density", "Density (g/cm3)"))
+
+    def __init__(self, owner):
+        import tkinter as tk
+        from tkinter import ttk
+        self.tk, self.ttk, self.owner = tk, ttk, owner
+        self.m = materials()
+        w = self.win = tk.Toplevel(owner.win)
+        w.title("Materials")
+        w.transient(owner.win)
+        w.grab_set()
+        w.resizable(False, False)
+        top = tk.Frame(w)
+        top.pack(fill="x", padx=14, pady=(12, 6))
+        tk.Label(top, text="Material", width=16, anchor="w").pack(side="left")
+        self.cur = tk.StringVar(value=next(iter(self.m)))
+        self.cb = ttk.Combobox(top, textvariable=self.cur, values=list(self.m), width=12)
+        self.cb.pack(side="left")
+        self.cb.bind("<<ComboboxSelected>>", lambda e: self.show())
+        ttk.Button(top, text="New", command=self.new).pack(side="left", padx=6)
+        self.vars = {}
+        for k, txt in self.FIELDS:
+            f = tk.Frame(w)
+            f.pack(fill="x", padx=14, pady=3)
+            tk.Label(f, text=txt, width=16, anchor="w").pack(side="left")
+            v = tk.StringVar()
+            ttk.Entry(f, textvariable=v, width=8).pack(side="left")
+            self.vars[k] = v
+        f = tk.Frame(w)
+        f.pack(fill="x", padx=14, pady=3)
+        self.wet = tk.BooleanVar()
+        ttk.Checkbutton(f, text="Picks up moisture (remind me to dry it)", variable=self.wet).pack(side="left")
+        f = tk.Frame(w)
+        f.pack(fill="x", padx=14, pady=3)
+        tk.Label(f, text="Notes", width=16, anchor="w").pack(side="left")
+        self.notes = tk.StringVar()
+        ttk.Entry(f, textvariable=self.notes, width=34).pack(side="left")
+        bot = tk.Frame(w)
+        bot.pack(fill="x", padx=14, pady=12)
+        ttk.Button(bot, text="Save", command=self.ok).pack(side="right")
+        ttk.Button(bot, text="Cancel", command=w.destroy).pack(side="right", padx=6)
+        self.shown = None
+        self.show()
+
+    def _keep(self):
+        if self.shown is None:
+            return
+        d = self.m.setdefault(self.shown, {})
+        for k, v in self.vars.items():
+            try:
+                d[k] = float(v.get()) if k == "density" else int(float(v.get()))
+            except ValueError:
+                pass
+        d["wet"] = bool(self.wet.get())
+        d["notes"] = self.notes.get().strip()
+
+    def show(self):
+        self._keep()
+        name = self.cur.get().strip().upper()
+        d = self.m.get(name, {})
+        for k, v in self.vars.items():
+            v.set(str(d.get(k, "")))
+        self.wet.set(bool(d.get("wet")))
+        self.notes.set(d.get("notes", ""))
+        self.shown = name
+
+    def new(self):
+        from tkinter import simpledialog
+        n = simpledialog.askstring("New material", "Name (like PLA-CF):", parent=self.win)
+        if n and n.strip():
+            n = n.strip().upper()
+            self.m.setdefault(n, dict(MATERIALS["PLA"], notes=""))
+            self.cb.config(values=list(self.m))
+            self.cur.set(n)
+            self.show()
+
+    def ok(self):
+        self._keep()
+        set_materials(self.m)
+        self.win.destroy()
+        self.owner.reload()
+
+
+# =====================================================================
 # Light schedules window
 # =====================================================================
 class _SchedWindow:
@@ -1908,3 +2398,4 @@ def setup(main_module):
     load()
     hub.setup(main_module)
     threading.Thread(target=xm4_thread, daemon=True).start()
+    threading.Thread(target=filament_thread, daemon=True).start()

@@ -379,6 +379,7 @@ void ctlTapTile(int i, int x, int y) {
     drawAll();
     return;
   }
+  if (t.k == 'w') { ctl.panel = 7; rad.sel = -1; rad.nextAt = 0; drawAll(); return; }
   if (t.k == 'r') { ctl.panel = 3; queueCmd("rklist"); drawAll(); return; }
   if (t.k == 's') { ctl.panel = 5; queueCmd("stats"); drawAll(); return; }
   if (t.cf) { ctl.confirm = i; drawAll(); return; }
@@ -450,6 +451,28 @@ void rkSend(int hit) {
 
 void ctlPanelTap(int x, int y) {
   bool close = x > CLOSE_CX - 40 && y < CLOSE_CY + 34;
+  if (ctl.panel == 7) {                                    // network radar
+    if (close) { chirp(); ctl.panel = 0; drawAll(); return; }
+    int best = -1;
+    float bd = 30 * 30;
+    for (int i = 0; i < rad.n; i++) {                      // a dot near the finger
+      float px, py;
+      radarPos(rad.d[i], RD_CX, RD_CY, RD_R, px, py);
+      float dd = (px - x) * (px - x) + (py - y) * (py - y);
+      if (dd < bd) { bd = dd; best = i; }
+    }
+    if (best < 0 && x >= 290 && y >= 90 && y < 90 + 5 * 30) {   // or a row of the list
+      int order[RD_MAX], m = 0;
+      for (int i = 0; i < rad.n; i++) order[m++] = i;
+      for (int i = 0; i < m; i++)
+        for (int j = i + 1; j < m; j++)
+          if (rad.d[order[j]].pm > rad.d[order[i]].pm) { int t = order[i]; order[i] = order[j]; order[j] = t; }
+      int k = (y - 90) / 30;
+      if (k < m) best = order[k];
+    }
+    if (best >= 0) { chirp(); rad.sel = best; drawAll(); }
+    return;
+  }
   if (ctl.panel >= 3) {
     if (ctl.panel == 6) {                                  // air quality
       if (ctl.cancelAsk) {
@@ -651,7 +674,14 @@ void animateControl(uint32_t now) {
     if (ctl.panel >= 3) { if (!ctl.cancelAsk) drawAll(); }
     else if (!ctl.panel && ui.idleP <= 0)
       for (int i = 0; i < ctl.n; i++)
-        if ((ctl.t[i].k == 'p' || ctl.t[i].k == 's' || ctl.t[i].k == 'v') && ctl.t[i].pg == ctl.sub) redrawTile(i);
+        if ((ctl.t[i].k == 'p' || ctl.t[i].k == 's' || ctl.t[i].k == 'v' || ctl.t[i].k == 'w') && ctl.t[i].pg == ctl.sub)
+          redrawTile(i);
+  }
+  // the radar's sweep keeps turning while its panel is open
+  static uint32_t lastSweep = 0;
+  if (ui.page == 1 && ctl.panel == 7 && now - lastSweep >= 50) {
+    lastSweep = now;
+    drawRegion(RD_CX - RD_R - 2, RD_CY - RD_R - 2, 2 * RD_R + 4, 2 * RD_R + 4);
   }
   // busy tiles (connecting headphones...) pulse
   static uint32_t lastBusy = 0;
@@ -825,6 +855,19 @@ bool ctlApplyTiles(const String &body, const char *ver, bool save) {
     t.cf = (o["cf"] | 0) != 0;
     t.min = o["min"] | 25;
     strncpy(t.ip, o["ip"] | "", sizeof(t.ip) - 1);
+    if (t.k == 'w') {                                      // the network radar: names the PC knows
+      static RadarName nm[RD_NAMES];
+      int nn = 0;
+      for (JsonVariant v : o["nm"].as<JsonArray>()) {
+        if (nn >= RD_NAMES) break;
+        if (!hexMac(v[0] | "", nm[nn].mac)) continue;
+        strncpy(nm[nn].n, v[1] | "", sizeof(nm[nn].n) - 1);
+        nm[nn].n[sizeof(nm[nn].n) - 1] = 0;
+        nn++;
+      }
+      memcpy(radN, nm, sizeof(RadarName) * nn);
+      nradN = nn;
+    }
     strncpy(t.fs, o["fs"] | "", sizeof(t.fs) - 1);
     t.fg = (int16_t)(o["fg"] | 0);
     t.fc = o["fc"] | 0x8410;
@@ -917,6 +960,20 @@ bool ctlApplyTiles(const String &body, const char *ver, bool save) {
   }
   for (int i = 0; i < na; i++) air[i] = akeep[i];
   nair = na;
+  // network radar (one)
+  hasRadar = false;
+  for (int i = 0; i < n; i++) {
+    if (tilesTmp[i].k != 'w') continue;
+    hasRadar = true;
+    if (strcmp(rad.ip, tilesTmp[i].ip) != 0) {
+      strncpy(rad.ip, tilesTmp[i].ip, sizeof(rad.ip) - 1);
+      rad.ip[sizeof(rad.ip) - 1] = 0;
+      rad.seen = rad.online = false; rad.n = 0; rad.nextAt = 0; rad.sel = -1;
+    }
+    strncpy(rad.id, tilesTmp[i].id, sizeof(rad.id) - 1);
+    break;
+  }
+  if (ctl.panel == 7 && !hasRadar) ctl.panel = 0;
   if (ctl.panel == 6 && ctl.aslot >= nair) ctl.panel = 0;
   ctlLayout();
   if (!same) { ctl.pressed = -1; ctl.confirm = -1; }
@@ -1410,6 +1467,49 @@ void ctlNetAir() {
     }
     UNLOCK();
   }
+}
+
+void ctlNetRadar() {
+  uint32_t now = millis();
+  char ip[32];
+  LOCK();
+  if (!hasRadar || !rad.ip[0] || (int32_t)(now - rad.nextAt) < 0) { UNLOCK(); return; }
+  bool watching = ui.page == 1 && ctl.panel == 7;
+  rad.nextAt = now + (!rad.online && rad.seen ? 20000 : watching ? 2000 : 10000);
+  strcpy(ip, rad.ip);
+  UNLOCK();
+  String body;
+  int code = prnGet(ip, "/api/radar", body, 1500);
+  JsonDocument d;
+  bool ok = code == 200 && !deserializeJson(d, body);
+  LOCK();
+  if (strcmp(rad.ip, ip) == 0) {
+    if (!ok) rad.online = false;
+    else {
+      rad.seen = rad.online = true;
+      rad.ch = d["ch"] | 0;
+      uint8_t selMac[6];
+      bool hadSel = rad.sel >= 0 && rad.sel < rad.n;
+      if (hadSel) memcpy(selMac, rad.d[rad.sel].mac, 6);
+      int n = 0;
+      for (JsonObject o : d["devs"].as<JsonArray>()) {
+        if (n >= RD_MAX) break;
+        RadarDev &v = rad.d[n];
+        if (!hexMac(o["m"] | "", v.mac)) continue;
+        v.rssi = (int8_t)(o["r"] | 0);
+        v.pm = (uint16_t)min((int)(o["pm"] | 0), 65535);
+        v.ago = (uint16_t)min((int)(o["ago"] | 0), 65535);
+        v.kb = o["kb"] | 0;
+        n++;
+      }
+      rad.n = n;
+      rad.sel = -1;
+      if (hadSel)
+        for (int i = 0; i < n; i++) if (memcmp(rad.d[i].mac, selMac, 6) == 0) rad.sel = i;
+    }
+    ctl.netDirty = true;
+  }
+  UNLOCK();
 }
 
 void ctlNetAirCmd(int slot, const char *act) {    // start / cancel the meter's clean-air calibration

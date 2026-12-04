@@ -101,7 +101,7 @@ jobs:
           sed -i "s/^APP_VERSION = 0 /APP_VERSION = ${GITHUB_RUN_NUMBER} /" pc/deskcyd.py
           grep -n "^APP_VERSION" pc/deskcyd.py
       - name: Build DeskCYD.exe
-        run: pyinstaller --onefile --noconsole --name DeskCYD --hidden-import pystray._win32 --add-data "pc/Figtree.ttf;." --add-data "pc/cities.json.gz;." --add-data "pc/VT323.ttf;." --collect-all pyaudiowpatch --collect-submodules comtypes --collect-submodules pycaw --collect-all kasa --hidden-import pynvml --hidden-import psutil --add-data "pc/whisper;whisper" pc/deskcyd.py
+        run: pyinstaller --onefile --noconsole --name DeskCYD --hidden-import pystray._win32 --add-data "pc/Figtree.ttf;." --add-data "pc/cities.json.gz;." --add-data "pc/VT323.ttf;." --add-data "pc/app.html;." --collect-all pyaudiowpatch --collect-submodules comtypes --collect-submodules pycaw --collect-all kasa --hidden-import pynvml --hidden-import psutil --add-data "pc/whisper;whisper" pc/deskcyd.py
       - uses: actions/upload-artifact@v4
         with:
           name: pc-app

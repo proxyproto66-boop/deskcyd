@@ -153,6 +153,23 @@ int main() {
     }
     themeColors(TH_DEFAULT); s.theme = TH_DEFAULT;
   }
+  // network radar panel
+  {
+    rad.seen = rad.online = true; rad.ch = 6; rad.n = 9;
+    const int8_t R[] = {-42, -51, -58, -63, -67, -72, -78, -84, 0};
+    const uint16_t P[] = {820, 140, 60, 12, 300, 4, 30, 2, 90};
+    for (int i = 0; i < rad.n; i++) {
+      RadarDev &d = rad.d[i];
+      for (int k = 0; k < 6; k++) d.mac[k] = (uint8_t)(i * 37 + k * 11 + 3);
+      d.rssi = R[i]; d.pm = P[i]; d.ago = i % 3; d.kb = 100 + i * 731;
+    }
+    nradN = 2;
+    memcpy(radN[0].mac, rad.d[0].mac, 6); strcpy(radN[0].n, "Gaming PC");
+    memcpy(radN[1].mac, rad.d[4].mac, 6); strcpy(radN[1].n, "Bambu P1S");
+    rad.sel = 4; s.page = 1; ctl.panel = 7;
+    renderScreen(c, s); save(c, "control-radar.ppm");
+    ctl.panel = 0; rad.sel = -1;
+  }
   // the living face: each mood, then the theme looks
   {
     bool tv = s.timeValid; s.timeValid = true; s.utc = 1764800000; s.idleP = 1; s.page = 1; ctl.panel = 0;

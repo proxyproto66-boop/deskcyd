@@ -126,6 +126,29 @@ RokuDev rk[RK_MAX];
 int nrk = 0, rkSel = 0;
 bool rkLoaded = false;
 
+// ---- light schedules (made in the PC app, run by the screen itself so they work with the PC off) ----
+#define SCH_MAX 8
+#define SCH_STEPS 10
+struct SchStep {
+  uint8_t ref;      // 0 a clock time, 1 sunrise, 2 sunset
+  int16_t t;        // minutes after midnight (ref 0), or minutes before (-) / after (+) the sun
+  uint8_t act;      // 0 off, 1 on
+  int8_t bri;       // 1..100, or -1 to leave it as it is
+  int8_t sw;        // colour (swatch 0..7), or -1 to leave it
+  int16_t off;      // turn off again this many minutes later (0 = no)
+};
+struct Sched {
+  char n[24];
+  bool en;
+  uint8_t days;     // bit 0 Sunday .. bit 6 Saturday
+  uint8_t ns;
+  SchStep st[SCH_STEPS];
+};
+Sched sch[SCH_MAX];
+int nsch = 0;
+bool schPaused = false;
+char schNext[44] = "";    // "Next: 5:30 PM - lights on"
+
 struct CtlState {
   int n = 0;
   CtlTile t[CTL_MAX];
@@ -611,6 +634,8 @@ static void renderLightsPanel(Canvas &c, const UiState &s) {
   drawSlider(c, LP_SL_X0, LP_SL_X1, LP_SL_Y, ctl.gBri, lc);
   for (int i = 0; i < 8; i++) drawSwatch(c, LP_SW_X0 + i * LP_SW_DX, LP_SW_Y, 20, i, ctl.sync && i == ctl.gSw);
   if (ctl.follow) c.textCentered(SCR_W / 2, 298, "Following the music - pick a colour to stop", F_SUB, C_APPLE_GREY2);
+  else if (nsch && schPaused) c.textCentered(SCR_W / 2, 298, "Schedules paused - tap here to resume", F_SUB, C_APPLE_YELLOW);
+  else if (nsch && schNext[0]) c.textCentered(SCR_W / 2, 298, schNext, F_SUB, C_APPLE_GREY2);
 }
 
 static int swatchOf(uint32_t v) {

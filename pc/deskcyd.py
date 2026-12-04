@@ -37,6 +37,7 @@ import unicodedata
 import control
 import hub
 import voice
+import webapp
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1459,6 +1460,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         url = urlparse(self.path)
         q = parse_qs(url.query)
+        if url.path.startswith("/app/"):            # the app window on this PC
+            webapp.handle_post(self, url.path, q)
+            return
         if url.path != "/api/voice":
             self._send(404, b"no", "text/plain")
             return
@@ -1483,6 +1487,9 @@ class Handler(BaseHTTPRequestHandler):
         dev = q.get("dev", ["cyd"])[0]
         if dev not in DEVICES:
             dev = "cyd"
+        if p == "/app" or p.startswith("/app/"):    # the app window on this PC
+            webapp.handle_get(self, p, q)
+            return
         if p == "/api/now":
             now = time.time()
             if dev == "s3":
@@ -1899,6 +1906,7 @@ def main():
     control.setup(sys.modules[__name__])      # Control center tiles (before the server answers)
     control.ui.start()
     voice.setup(sys.modules[__name__])
+    webapp.setup(sys.modules[__name__])
     threading.Thread(target=media_thread, daemon=True).start()
     threading.Thread(target=media_watchdog, daemon=True).start()
     threading.Thread(target=beacon_thread, daemon=True).start()
@@ -1914,8 +1922,8 @@ def main():
     menu = pystray.Menu(
         pystray.MenuItem(status_text, None, enabled=False),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Control center...", lambda icon, item: control.open_setup()),
-        pystray.MenuItem("Filament...", lambda icon, item: control.ui.call(lambda: control._FilamentWindow(None))),
+        pystray.MenuItem("Open DeskCYD", lambda icon, item: webapp.open_window(), default=True),
+        pystray.MenuItem("Filament...", lambda icon, item: webapp.open_window("filament")),
         pystray.MenuItem("Kasa account...", kasa_click),
         pystray.MenuItem(spotify_label, spotify_menu),
         pystray.MenuItem(app_update_label, app_update_click),

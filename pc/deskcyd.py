@@ -1504,7 +1504,7 @@ class Handler(BaseHTTPRequestHandler):
             st["epoch"] = int(now)
             try:
                 st["tv"] = control.version()          # Control center tiles changed?
-                if hub.stats.mini:
+                if hub.stats.mini or hub.stats.temps:
                     st["pc"] = hub.stats.mini_values()
             except Exception as e:
                 print("tiles error:", e)

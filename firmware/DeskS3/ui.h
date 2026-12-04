@@ -19,14 +19,144 @@
 static const uint16_t C_SPOTIFY_GREEN = rgb(30, 215, 96);
 static const uint16_t C_GREY_TEXT = rgb(179, 179, 179);
 static const uint16_t C_DIM_TEXT = rgb(138, 138, 138);
-static const uint16_t C_APPLE_CARD = rgb(28, 28, 30);
-static const uint16_t C_APPLE_SEP = rgb(56, 56, 58);
+// these change with the theme (themeColors below)
+static uint16_t C_APPLE_CARD = rgb(28, 28, 30);
+static uint16_t C_APPLE_SEP = rgb(56, 56, 58);
 static const uint16_t C_APPLE_GREEN = rgb(52, 199, 89);
-static const uint16_t C_APPLE_BLUE = rgb(10, 132, 255);
-static const uint16_t C_APPLE_GREY2 = rgb(142, 142, 147);
+static uint16_t C_APPLE_BLUE = rgb(10, 132, 255);
+static uint16_t C_APPLE_GREY2 = rgb(142, 142, 147);
 static const uint16_t C_APPLE_YELLOW = rgb(255, 214, 10);
-static const uint16_t C_TOGGLE_OFF = rgb(57, 57, 61);
-static const uint16_t C_PANEL = rgb(30, 30, 32);
+static uint16_t C_TOGGLE_OFF = rgb(57, 57, 61);
+static uint16_t C_PANEL = rgb(30, 30, 32);
+static uint16_t C_BG = 0, C_BG2 = 0;      // page background (top and bottom of its gradient)
+
+// ---------------- themes ----------------
+enum { TH_DEFAULT, TH_FEMBOY, TH_CRT, TH_SYNTH, TH_AMBER, TH_LOFI, TH_COUNT };
+static const char *const THEME_NAMES[TH_COUNT] = {"Default", "Femboy", "CRT", "Synthwave", "Terminal Amber",
+                                                  "Lo-fi Bedroom"};
+static int g_theme = TH_DEFAULT;
+
+static void themeColors(int t) {
+  g_theme = t;
+  C_BG = C_BG2 = 0;
+  C_APPLE_CARD = rgb(28, 28, 30);
+  C_APPLE_SEP = rgb(56, 56, 58);
+  C_APPLE_BLUE = rgb(10, 132, 255);
+  C_APPLE_GREY2 = rgb(142, 142, 147);
+  C_TOGGLE_OFF = rgb(57, 57, 61);
+  C_PANEL = rgb(30, 30, 32);
+  switch (t) {
+    case TH_FEMBOY:          // soft pink and lavender on a deep plum
+      C_BG = rgb(40, 18, 40); C_BG2 = rgb(30, 22, 58);
+      C_APPLE_CARD = rgb(72, 38, 74); C_APPLE_SEP = rgb(104, 64, 108);
+      C_APPLE_BLUE = rgb(255, 128, 196); C_APPLE_GREY2 = rgb(240, 184, 220);
+      C_TOGGLE_OFF = rgb(96, 60, 100); C_PANEL = rgb(60, 32, 64);
+      break;
+    case TH_SYNTH:           // neon pink and cyan on deep purple
+      C_BG = rgb(20, 6, 40); C_BG2 = rgb(64, 10, 76);
+      C_APPLE_CARD = rgb(42, 16, 66); C_APPLE_SEP = rgb(84, 36, 112);
+      C_APPLE_BLUE = rgb(0, 224, 255); C_APPLE_GREY2 = rgb(150, 214, 255);
+      C_TOGGLE_OFF = rgb(72, 34, 100); C_PANEL = rgb(36, 14, 58);
+      break;
+    case TH_LOFI:            // warm browns, a lamp's glow
+      C_BG = rgb(30, 22, 26); C_BG2 = rgb(56, 36, 32);
+      C_APPLE_CARD = rgb(66, 48, 46); C_APPLE_SEP = rgb(94, 72, 66);
+      C_APPLE_BLUE = rgb(255, 168, 106); C_APPLE_GREY2 = rgb(216, 186, 162);
+      C_TOGGLE_OFF = rgb(86, 66, 62); C_PANEL = rgb(56, 42, 40);
+      break;
+    default: break;          // Default, CRT and Terminal Amber (those two are a filter on top)
+  }
+}
+
+static void drawHeart(struct Canvas &c, float x, float y, float r, uint16_t col, uint8_t a) {
+  c.fillCircle(x - r * 0.5f, y, r * 0.58f, col, a);
+  c.fillCircle(x + r * 0.5f, y, r * 0.58f, col, a);
+  c.fillTri(x - r * 1.06f, y + r * 0.18f, x + r * 1.06f, y + r * 0.18f, x, y + r * 1.25f, col);
+}
+
+// a whole-page background for the theme (works on a strip of the screen too)
+static void themeBg(Canvas &c) {
+  if (C_BG == C_BG2) c.fillRect(c.ox, c.oy, c.w, c.h, C_BG);
+  else {
+    // a smooth gradient: dithered, because the screen has only 32 steps of red and blue
+    static const uint8_t BAY[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+    int r0 = (C_BG >> 11) & 31, g0 = (C_BG >> 5) & 63, b0 = C_BG & 31;
+    int r1 = (C_BG2 >> 11) & 31, g1 = (C_BG2 >> 5) & 63, b1 = C_BG2 & 31;
+    for (int y = c.oy; y < c.oy + c.h; y++) {
+      int r = (r0 << 8) + (r1 - r0) * 256 * y / (SCR_H - 1);       // 8.8 fixed point
+      int g = (g0 << 8) + (g1 - g0) * 256 * y / (SCR_H - 1);
+      int b = (b0 << 8) + (b1 - b0) * 256 * y / (SCR_H - 1);
+      uint16_t *p = c.at(c.ox, y);
+      const uint8_t *row = BAY[y & 3];
+      for (int x = c.ox; x < c.ox + c.w; x++) {
+        int t = row[x & 3] * 16 + 8;
+        int ri = (r + t) >> 8, gi = (g + t) >> 8, bi = (b + t) >> 8;
+        *p++ = (uint16_t)((ri > 31 ? 31 : ri) << 11 | (gi > 63 ? 63 : gi) << 5 | (bi > 31 ? 31 : bi));
+      }
+    }
+  }
+  if (g_theme == TH_FEMBOY) {
+    static const int16_t H[][3] = {{36, 60, 9}, {440, 90, 7}, {404, 214, 11}, {70, 250, 8}, {250, 300, 6}, {150, 150, 5},
+                                   {330, 40, 5}};
+    for (auto &h : H) {
+      uint16_t col = mix565(C_BG, rgb(255, 150, 210), 70);
+      drawHeart(c, h[0], h[1], h[2], col, 255);
+    }
+  } else if (g_theme == TH_SYNTH) {
+    const int HZ = 274, CX = SCR_W / 2, R = 50, SCY = HZ - 14;
+    for (int y = SCY - R; y < HZ; y++) {           // the striped sun sinking into the horizon
+      int dy = HZ - y;
+      if (dy < 36 && dy > 2 && (dy / 5) % 2 == 0) continue;
+      float hw = sqrtf(fmaxf(0, (float)(R * R - (y - SCY) * (y - SCY))));
+      if (hw < 1) continue;
+      uint16_t col = mix565(rgb(255, 56, 150), rgb(255, 214, 80), (uint8_t)(dy * 255 / (R + 14)));
+      c.fillRect((int)(CX - hw), y, (int)(2 * hw), 1, col, 90);
+    }
+    uint16_t gl = mix565(C_BG2, rgb(255, 64, 210), 120);
+    c.fillRect(c.ox, HZ, c.w, 1, mix565(C_BG2, rgb(255, 120, 230), 200));
+    for (int k = 1; k < 9; k++) {                  // floor lines coming towards you
+      int y = HZ + k * k + 2 * k;
+      if (y >= SCR_H) break;
+      c.fillRect(c.ox, y, c.w, 1, gl);
+    }
+    for (int k = -9; k <= 9; k++) c.line(CX + k * 14, HZ, CX + k * 70, SCR_H + 4, 1.0f, gl);
+  }
+}
+
+// little extras on the idle clock: a sleeping cat (Lo-fi), a shark (Femboy)
+static void themeIdleDeco(Canvas &c) {
+  if (g_theme == TH_LOFI) {
+    const float x = 76, y = 292;
+    uint16_t fur = rgb(150, 116, 98), dark = rgb(96, 70, 60);
+    c.fillRoundRect((int)x - 34, (int)y - 14, 68, 28, 14, fur);         // curled-up body
+    c.fillCircle(x + 26, y - 6, 13, fur);                                // head
+    c.fillTri(x + 16, y - 14, x + 22, y - 27, x + 27, y - 16, fur);     // ears
+    c.fillTri(x + 27, y - 16, x + 34, y - 27, x + 37, y - 12, fur);
+    c.line(x + 20, y - 6, x + 25, y - 5, 1.6f, dark);                    // closed eyes
+    c.line(x + 29, y - 5, x + 34, y - 6, 1.6f, dark);
+    c.line(x - 32, y + 8, x - 8, y + 12, 5, fur);                        // tail round the front
+    c.text((int)x + 42, (int)y - 40, "z", F_SMALL, rgb(216, 186, 162));
+    c.text((int)x + 54, (int)y - 54, "z", F_SMALL, rgb(150, 126, 110));
+  } else if (g_theme == TH_FEMBOY) {
+    const float x = 404, y = 290;
+    uint16_t body = rgb(244, 150, 204), belly = rgb(255, 236, 246), dark = rgb(70, 30, 60);
+    c.fillTri(x - 40, y, x - 62, y - 16, x - 60, y + 14, body);         // tail
+    c.fillRoundRect((int)x - 46, (int)y - 13, 86, 26, 13, body);
+    c.fillRoundRect((int)x - 30, (int)y + 1, 66, 11, 5.5f, belly);      // white tummy
+    c.fillTri(x - 8, y - 12, x + 8, y - 12, x - 10, y - 28, body);      // fin
+    c.fillCircle(x + 26, y - 3, 2.6f, dark);                            // eye
+    c.line(x + 24, y + 6, x + 34, y + 5, 1.4f, dark);                    // smile
+    drawHeart(c, x + 50, y - 26, 6, rgb(255, 128, 196), 255);
+  }
+}
+
+// a slider's filled part: striped like a thigh-high sock in the Femboy theme
+static void themeBar(Canvas &c, int x, int y, int w, int h, uint16_t col) {
+  c.fillRoundRect(x, y, w, h, h / 2.0f, col);
+  if (g_theme != TH_FEMBOY) return;
+  c.fillRoundRect(x, y, w, h, h / 2.0f, rgb(255, 150, 206));
+  for (int sx = x + h / 2 + 6; sx < x + w - h / 2 - 3; sx += 12) c.fillRect(sx, y, 6, h, rgb(255, 255, 255));
+}
 
 // terminal mode colours (must match the PC app)
 static const uint16_t TERM_BG = rgb(3, 17, 10);
@@ -201,6 +331,7 @@ struct UiState {
   char voiceMsg[48] = "";
   float db = -60;                // music loudness, dB (0 = loudest possible)
   int lightMode = 0;             // RGB light: 0 album colour, 1 same as the ring
+  int theme = 0;                 // TH_DEFAULT, TH_FEMBOY, ... (CRT and Terminal Amber also set term)
   int fps = 0;                   // last measured frame rate (Settings > About)
   bool idleOn = false;           // idle clock setting
   float idleP = 0;               // 0 Now Playing .. 1 idle clock
@@ -1128,7 +1259,7 @@ static void drawSlider(Canvas &c, int y, int v) {
   float f = v / 100.0f;
   int kx = SLIDER_X0 + (int)((SLIDER_X1 - SLIDER_X0) * f);
   c.fillRoundRect(SLIDER_X0, cy - 2, SLIDER_X1 - SLIDER_X0, 4, 2, C_TOGGLE_OFF);
-  if (kx > SLIDER_X0) c.fillRoundRect(SLIDER_X0, cy - 2, kx - SLIDER_X0, 4, 2, C_APPLE_BLUE);
+  if (kx > SLIDER_X0) themeBar(c, SLIDER_X0, cy - 2, kx - SLIDER_X0, 4, C_APPLE_BLUE);
   c.fillCircle(kx, cy + 1, 13, C_BLACK, 60);
   c.fillCircle(kx, cy, 12, C_WHITE);
 }
@@ -1160,7 +1291,7 @@ static void drawSetRow(Canvas &c, const UiState &s, int row, int y) {
     case SR_NEND: label = "Night ends"; break;
     case SR_RING: label = "Ring color"; break;
     case SR_UPNEXT: label = "Up Next"; break;
-    case SR_TERM: label = "Terminal mode"; break;
+    case SR_TERM: label = "Theme"; break;
     case SR_DB: label = "Decibel meter"; break;
     case SR_IDLE: label = "Idle clock"; break;
     case SR_SENS: label = "Visualizer feel"; break;
@@ -1213,7 +1344,11 @@ static void drawSetRow(Canvas &c, const UiState &s, int row, int y) {
       break;
     }
     case SR_UPNEXT: drawToggle(c, SET_TOGGLE_X, y + 6, s.upNextOn); break;
-    case SR_TERM: drawToggle(c, SET_TOGGLE_X, y + 6, s.term); break;
+    case SR_TERM: {
+      c.textRight(428, ty, THEME_NAMES[s.theme % TH_COUNT], F_BODY, C_APPLE_GREY2);
+      drawChevron(c, 446, y + SET_ROW_H / 2, false, rgb(99, 99, 102));
+      break;
+    }
     case SR_DB: drawToggle(c, SET_TOGGLE_X, y + 6, s.dbOn); break;
     case SR_IDLE: drawToggle(c, SET_TOGGLE_X, y + 6, s.idleOn); break;
     case SR_SENS: {
@@ -1267,7 +1402,7 @@ static uint32_t settingsSig(const UiState &s) {
   mixs(s.locName); mixv(s.fw); mixv(s.fwLatest); mixv(s.appVer); mixv(s.fwReady); mixs(s.ssid);
   mixv(s.invert); mixv(s.anim); mixv(s.flipped); mixv(s.otaProgress); mixv(s.dimOn); mixv(s.dimMin);
   mixv(s.nightOn); mixv(s.nightStart); mixv(s.nightEnd); mixv(s.ringColor); mixv(s.upNextOn);
-  mixv(s.term); mixv(s.dbOn); mixv(s.idleOn); mixv(s.vizSens); mixv(s.lightMode); mixv(ringColorOf(s));
+  mixv(s.term); mixv(s.theme); mixv(C_BG); mixv(s.dbOn); mixv(s.idleOn); mixv(s.vizSens); mixv(s.lightMode); mixv(ringColorOf(s));
   return h;
 }
 
@@ -1306,7 +1441,7 @@ static void settingsPicUpdate(const UiState &s) {
   Canvas t;
   t.attach(setPic, SCR_W * H);
   t.setArea(0, 0, SCR_W, H);
-  t.fillRect(0, 0, SCR_W, H, C_BLACK);
+  t.fillRect(0, 0, SCR_W, H, C_BG);
   drawSettingsContent(t, s, 0, false);
   setPicSig = sig;
   setPicOk = true;
@@ -1319,7 +1454,7 @@ static void settingsPicRow(const UiState &s, int row) {
   Canvas t;
   t.attach(setPic + (size_t)y * SCR_W, SCR_W * SET_ROW_H);
   t.setArea(0, y, SCR_W, SET_ROW_H);
-  t.fillRect(0, y, SCR_W, SET_ROW_H, C_BLACK);
+  t.fillRect(0, y, SCR_W, SET_ROW_H, C_BG);
   for (int g = 0; g < SET_NGROUPS; g++) {      // the card behind it (clipped to this row: corners stay right)
     const SetGroup &G = SET_GROUPS[g];
     if (row < G.first || row >= G.first + G.count) continue;
@@ -1339,7 +1474,7 @@ static void renderSettings(Canvas &c, const UiState &s) {
     for (int y = c.oy; y < c.oy + c.h; y++) {
       int cy = y + s.setScroll;            // row of the stored picture
       uint16_t *d = c.at(c.ox, y);
-      if (cy < 0 || cy >= H) { for (int x = 0; x < c.w; x++) d[x] = C_BLACK; continue; }
+      if (cy < 0 || cy >= H) { for (int x = 0; x < c.w; x++) d[x] = C_BG; continue; }
       memcpy(d, setPic + (size_t)cy * SCR_W + c.ox, c.w * 2);
     }
     // the live row (visualizer status) is drawn fresh
@@ -1349,13 +1484,13 @@ static void renderSettings(Canvas &c, const UiState &s) {
       drawSetRow(c, s, SR_STATUS, y);
     }
   } else {
-    c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK);
+    c.fillRect(c.ox, c.oy, c.w, c.h, C_BG);
     drawSettingsContent(c, s, off, true);
   }
   // fixed bar behind the page dots
-  c.fillRect(0, 0, SCR_W, TOP_H, C_BLACK);
+  c.fillRect(0, 0, SCR_W, TOP_H, C_BG);
   if (s.setScroll > 4) c.fillRect(0, TOP_H - 1, SCR_W, 1, C_APPLE_SEP);
-  drawTopStrip(c, s, C_BLACK, true);
+  drawTopStrip(c, s, C_BG, true);
   drawListThumb(c, s.setScroll, setMaxScroll(), setContentH(), TOP_H, SCR_W - 7);
   drawToast(c, s);
 }
@@ -1372,7 +1507,7 @@ static const char *locItem(const UiState &s, int i, char *out, int outLen) {
 }
 
 static void renderLocPicker(Canvas &c, const UiState &s) {
-  c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK);
+  c.fillRect(c.ox, c.oy, c.w, c.h, C_BG);
   int tx = 20;
   if (s.locLevel > 0) {
     drawChevron(c, 26, 40, true, C_APPLE_BLUE);
@@ -1447,7 +1582,7 @@ static void renderOta(Canvas &c, const UiState &s) {
 
 // Idle clock: big time, the date and the weather.
 static void drawIdleClock(Canvas &c, const UiState &s, uint8_t a) {
-  uint16_t white = mix565(C_BLACK, C_WHITE, a), grey = mix565(C_BLACK, C_APPLE_GREY2, a);
+  uint16_t white = mix565(C_BG, C_WHITE, a), grey = mix565(C_BG, C_APPLE_GREY2, a);
   if (!s.timeValid) { c.textCentered(SCR_W / 2, 140, "--:--", F_TITLE, white); return; }
   int64_t lt = s.utc + s.tzoff;
   time_t tt = (time_t)lt;
@@ -1484,25 +1619,27 @@ static void renderPage(Canvas &c, const UiState &s, int page) {
   if (page == 0) {
     if (s.status[0]) renderStatus(c, s);
     else if (s.idleP >= 1) {
-      c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK);
-      drawTopStrip(c, s, C_BLACK, true);
+      themeBg(c);
+      themeIdleDeco(c);
+      drawTopStrip(c, s, C_BG, true);
       drawIdleClock(c, s, 255);
     } else {
       renderNowPlaying(c, s);
       if (s.idleP > 0) {
-        c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK, (uint8_t)(s.idleP * 255));
+        c.fillRect(c.ox, c.oy, c.w, c.h, C_BG, (uint8_t)(s.idleP * 255));
         drawIdleClock(c, s, (uint8_t)(s.idleP * 255));
       }
     }
   } else if (page == 1) {
     if (s.idleP >= 1 && !ctl.panel) {
-      c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK);
-      drawTopStrip(c, s, C_BLACK, true);
+      themeBg(c);
+      themeIdleDeco(c);
+      drawTopStrip(c, s, C_BG, true);
       drawIdleClock(c, s, 255);
     } else {
       renderControl(c, s);
       if (s.idleP > 0 && !ctl.panel) {
-        c.fillRect(c.ox, c.oy, c.w, c.h, C_BLACK, (uint8_t)(s.idleP * 255));
+        c.fillRect(c.ox, c.oy, c.w, c.h, C_BG, (uint8_t)(s.idleP * 255));
         drawIdleClock(c, s, (uint8_t)(s.idleP * 255));
       }
     }

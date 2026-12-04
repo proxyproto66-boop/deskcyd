@@ -356,6 +356,7 @@ struct UiState {
   int theme = 0;                 // TH_DEFAULT, TH_FEMBOY, ... (CRT and Terminal Amber also set term)
   // the living face (idle screen): mood and animation, worked out in the main loop
   bool faceOn = true;            // idle screen shows the face (else the big clock)
+  bool meltOn = true;            // the screen melts when the PC's GPU / CPU run hot
   int faceMood = 0;              // FM_...
   float faceLX = 0, faceLY = 0;  // where it looks, -1..1
   float faceBlink = 0;           // 0 open .. 1 shut
@@ -1221,7 +1222,7 @@ static void drawWxIcon(Canvas &c, float cx, float cy, float size, int code, bool
 
 // ---------------- Settings (Apple style) ----------------
 enum SetRow { SR_LOCATION, SR_UNITS, SR_24H, SR_LANG,
-              SR_INVERT, SR_ANIM, SR_FLIP, SR_DIM, SR_DIMMIN, SR_NIGHT, SR_NSTART, SR_NEND, SR_IDLE,
+              SR_INVERT, SR_ANIM, SR_FLIP, SR_DIM, SR_DIMMIN, SR_NIGHT, SR_NSTART, SR_NEND, SR_IDLE, SR_MELT,
               SR_RING, SR_SENS, SR_UPNEXT, SR_TERM, SR_DB,
               SR_GLOW, SR_LIGHTC, SR_HAPTIC,
               SR_SNDPACK, SR_CHIRP, SR_TAPSND, SR_DONESND, SR_ALERTSND, SR_BOOTSND, SR_ALERTVOL,
@@ -1231,7 +1232,7 @@ struct SetGroup { const char *title; int first, count; };
 static const SetGroup SET_GROUPS[] = {
   {"WEATHER & TIME", SR_LOCATION, 3},
   {"GENERAL", SR_LANG, 1},
-  {"DISPLAY", SR_INVERT, 9},
+  {"DISPLAY", SR_INVERT, 10},
   {"NOW PLAYING", SR_RING, 5},
   {"RGB LIGHT", SR_GLOW, 3},
   {"SOUNDS", SR_SNDPACK, 7},
@@ -1338,6 +1339,7 @@ static void drawSetRow(Canvas &c, const UiState &s, int row, int y) {
     case SR_TERM: label = "Theme"; break;
     case SR_DB: label = "Decibel meter"; break;
     case SR_IDLE: label = "Idle screen"; break;
+    case SR_MELT: label = "Melt when the PC is hot"; break;
     case SR_SENS: label = "Visualizer feel"; break;
     case SR_STATUS: label = "Visualizer"; break;
   }
@@ -1405,6 +1407,7 @@ static void drawSetRow(Canvas &c, const UiState &s, int row, int y) {
       break;
     }
     case SR_DB: drawToggle(c, SET_TOGGLE_X, y + 6, s.dbOn); break;
+    case SR_MELT: drawToggle(c, SET_TOGGLE_X, y + 6, s.meltOn); break;
     case SR_IDLE: {
       c.textRight(428, ty, !s.idleOn ? "Off" : s.faceOn ? "Face" : "Clock", F_BODY, C_APPLE_GREY2);
       drawChevron(c, 446, y + SET_ROW_H / 2, false, rgb(99, 99, 102));
@@ -1461,7 +1464,7 @@ static uint32_t settingsSig(const UiState &s) {
   mixs(s.locName); mixv(s.fw); mixv(s.fwLatest); mixv(s.appVer); mixv(s.fwReady); mixs(s.ssid);
   mixv(s.invert); mixv(s.anim); mixv(s.flipped); mixv(s.otaProgress); mixv(s.dimOn); mixv(s.dimMin);
   mixv(s.nightOn); mixv(s.nightStart); mixv(s.nightEnd); mixv(s.ringColor); mixv(s.upNextOn);
-  mixv(s.term); mixv(s.faceOn); mixv(s.theme); mixv(C_BG); mixv(s.dbOn); mixv(s.idleOn); mixv(s.vizSens); mixv(s.lightMode); mixv(ringColorOf(s));
+  mixv(s.term); mixv(s.faceOn); mixv(s.meltOn); mixv(s.theme); mixv(C_BG); mixv(s.dbOn); mixv(s.idleOn); mixv(s.vizSens); mixv(s.lightMode); mixv(ringColorOf(s));
   return h;
 }
 

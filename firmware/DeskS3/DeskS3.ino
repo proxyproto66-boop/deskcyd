@@ -53,38 +53,6 @@ enum { WHY_NONE = 0, WHY_NET = 1, WHY_MEM = 2, WHY_UPDATE = 3, WHY_WIFI = 4 };
 uint32_t toastMs = 2500;   // how long the next toast stays up
 char bootNote[48] = "";
 
-void noteRestart(uint32_t why) {
-  rstMagic = RST_MAGIC;
-  rstWhy = why;
-  rstUpS = millis() / 1000;
-}
-
-// a short line for the screen, or "" for an ordinary power-on
-void restartMessage(char *out, size_t n) {
-  out[0] = 0;
-  bool mine = rstMagic == RST_MAGIC;
-  uint32_t why = mine ? rstWhy : WHY_NONE, up = mine ? rstUpS : 0;
-  const char *what = nullptr;
-  switch (esp_reset_reason()) {
-    case ESP_RST_SW:
-      what = why == WHY_NET ? "network got stuck" : why == WHY_MEM ? "memory ran low"
-           : why == WHY_WIFI ? "Wi-Fi setup timed out" : why == WHY_UPDATE ? nullptr : "software restart";
-      break;
-    case ESP_RST_PANIC:    what = "it crashed"; break;
-    case ESP_RST_INT_WDT:
-    case ESP_RST_TASK_WDT:
-    case ESP_RST_WDT:      what = "it froze"; break;
-    case ESP_RST_BROWNOUT: what = "power dipped"; break;
-    default: break;        // power-on, reset button, USB: nothing to report
-  }
-  if (what) {
-    if (up) snprintf(out, n, "Restarted: %s (after %luh %02lum)", what, (unsigned long)(up / 3600), (unsigned long)(up / 60 % 60));
-    else snprintf(out, n, "Restarted: %s", what);
-  }
-  Serial.printf("Reset reason %d, last note %lu, up %lus, lowest free RAM %lu: %s\n", (int)esp_reset_reason(),
-                (unsigned long)why, (unsigned long)up, (unsigned long)(mine ? rstMinHeap : 0), out[0] ? out : "normal start");
-  rstMagic = RST_MAGIC; rstWhy = WHY_NONE; rstUpS = 0; rstMinHeap = 0;
-}
 Canvas cv;                     // off-screen buffer (internal RAM) used for normal drawing
 Canvas pageCv;                 // full-page canvas on top of pageA / pageB
 UiState ui;                    // everything on screen (guarded by mtx)
@@ -2554,6 +2522,38 @@ void setup() {
   xTaskCreatePinnedToCore(netTask, "net", 12288, nullptr, 1, nullptr, 0);
 }
 
+void noteRestart(uint32_t why) {
+  rstMagic = RST_MAGIC;
+  rstWhy = why;
+  rstUpS = millis() / 1000;
+}
+
+// a short line for the screen, or "" for an ordinary power-on
+void restartMessage(char *out, size_t n) {
+  out[0] = 0;
+  bool mine = rstMagic == RST_MAGIC;
+  uint32_t why = mine ? rstWhy : WHY_NONE, up = mine ? rstUpS : 0;
+  const char *what = nullptr;
+  switch (esp_reset_reason()) {
+    case ESP_RST_SW:
+      what = why == WHY_NET ? "network got stuck" : why == WHY_MEM ? "memory ran low"
+           : why == WHY_WIFI ? "Wi-Fi setup timed out" : why == WHY_UPDATE ? nullptr : "software restart";
+      break;
+    case ESP_RST_PANIC:    what = "it crashed"; break;
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:      what = "it froze"; break;
+    case ESP_RST_BROWNOUT: what = "power dipped"; break;
+    default: break;        // power-on, reset button, USB: nothing to report
+  }
+  if (what) {
+    if (up) snprintf(out, n, "Restarted: %s (after %luh %02lum)", what, (unsigned long)(up / 3600), (unsigned long)(up / 60 % 60));
+    else snprintf(out, n, "Restarted: %s", what);
+  }
+  Serial.printf("Reset reason %d, last note %lu, up %lus, lowest free RAM %lu: %s\n", (int)esp_reset_reason(),
+                (unsigned long)why, (unsigned long)up, (unsigned long)(mine ? rstMinHeap : 0), out[0] ? out : "normal start");
+  rstMagic = RST_MAGIC; rstWhy = WHY_NONE; rstUpS = 0; rstMinHeap = 0;
+}
 // Last line of defence against freezes: if the network task stops for a long time, or memory
 // stays low, restart quietly (takes a few seconds) - but never while someone is touching the screen.
 // Brief dips (a big download, a slow printer) are normal and no longer count.

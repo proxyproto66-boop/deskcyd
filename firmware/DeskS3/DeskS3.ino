@@ -30,6 +30,8 @@
 #include <ArduinoJson.h>
 #include <WiFiManager.h>
 #include <Preferences.h>
+#include "esp_system.h"
+#include "esp_attr.h"
 #include <Update.h>
 #include <time.h>
 #include "fonts.h"
@@ -42,6 +44,47 @@ uint16_t *pageA = nullptr, *pageB = nullptr;   // two full pages in PSRAM (for s
 
 // ---------- shared state ----------
 Preferences prefs;
+
+// Why the last restart happened. These live in RTC memory, which survives a crash or a
+// software restart (not unplugging), so the next boot can say what went wrong.
+#define RST_MAGIC 0xDE5CC1D0u
+RTC_NOINIT_ATTR uint32_t rstMagic, rstWhy, rstUpS, rstMinHeap;
+enum { WHY_NONE = 0, WHY_NET = 1, WHY_MEM = 2, WHY_UPDATE = 3, WHY_WIFI = 4 };
+uint32_t toastMs = 2500;   // how long the next toast stays up
+char bootNote[48] = "";
+
+void noteRestart(uint32_t why) {
+  rstMagic = RST_MAGIC;
+  rstWhy = why;
+  rstUpS = millis() / 1000;
+}
+
+// a short line for the screen, or "" for an ordinary power-on
+void restartMessage(char *out, size_t n) {
+  out[0] = 0;
+  bool mine = rstMagic == RST_MAGIC;
+  uint32_t why = mine ? rstWhy : WHY_NONE, up = mine ? rstUpS : 0;
+  const char *what = nullptr;
+  switch (esp_reset_reason()) {
+    case ESP_RST_SW:
+      what = why == WHY_NET ? "network got stuck" : why == WHY_MEM ? "memory ran low"
+           : why == WHY_WIFI ? "Wi-Fi setup timed out" : why == WHY_UPDATE ? nullptr : "software restart";
+      break;
+    case ESP_RST_PANIC:    what = "it crashed"; break;
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:      what = "it froze"; break;
+    case ESP_RST_BROWNOUT: what = "power dipped"; break;
+    default: break;        // power-on, reset button, USB: nothing to report
+  }
+  if (what) {
+    if (up) snprintf(out, n, "Restarted: %s (after %luh %02lum)", what, (unsigned long)(up / 3600), (unsigned long)(up / 60 % 60));
+    else snprintf(out, n, "Restarted: %s", what);
+  }
+  Serial.printf("Reset reason %d, last note %lu, up %lus, lowest free RAM %lu: %s\n", (int)esp_reset_reason(),
+                (unsigned long)why, (unsigned long)up, (unsigned long)(mine ? rstMinHeap : 0), out[0] ? out : "normal start");
+  rstMagic = RST_MAGIC; rstWhy = WHY_NONE; rstUpS = 0; rstMinHeap = 0;
+}
 Canvas cv;                     // off-screen buffer (internal RAM) used for normal drawing
 Canvas pageCv;                 // full-page canvas on top of pageA / pageB
 UiState ui;                    // everything on screen (guarded by mtx)
@@ -932,6 +975,7 @@ void doOta() {
   if (ok) {
     LOCK(); ui.otaProgress = 100; nf.full = true; UNLOCK();
     delay(800);
+    noteRestart(WHY_UPDATE);
     ESP.restart();
   }
   LOCK(); ui.otaProgress = -1; showToast("Update failed - try again"); nf.full = true; UNLOCK();
@@ -2177,7 +2221,8 @@ void animate() {
   if (nf.toastNew) {
     nf.toastNew = false;
     ui.toastOn = ui.toast[0] != 0;
-    toastUntil = now + 2500;
+    toastUntil = now + toastMs;
+    toastMs = 2500;
     drawAll();
   }
   if (ui.toastOn && now > toastUntil) { ui.toastOn = false; drawAll(); }
@@ -2360,7 +2405,7 @@ void setupWiFi() {
   wm.setAPCallback(showSetupScreen);
   wm.setTitle("DeskCYD");
   wm.setConnectTimeout(20);
-  if (!wm.autoConnect("DeskCYD-Setup")) ESP.restart();
+  if (!wm.autoConnect("DeskCYD-Setup")) { noteRestart(WHY_WIFI); ESP.restart(); }
   WiFi.setAutoReconnect(true);
   configTime(0, 0, "pool.ntp.org", "time.google.com");   // clock for the map, even without the PC
   Serial.print("Wi-Fi OK, my IP: ");
@@ -2380,6 +2425,7 @@ void setup() {
   digitalWrite(HAPTIC_PIN, LOW);
   Serial.begin(115200);
   Serial.printf("DeskCYD firmware v%d\n", FW_VERSION);
+  restartMessage(bootNote, sizeof(bootNote));
   pinMode(0, INPUT_PULLUP);   // BOOT button
   mtx = xSemaphoreCreateMutex();
   cmdMtx = xSemaphoreCreateMutex();
@@ -2501,23 +2547,38 @@ void setup() {
   strncpy(ui.ip, WiFi.localIP().toString().c_str(), sizeof(ui.ip) - 1);
   ui.status[0] = 0;
   nf.full = true;
+  if (bootNote[0]) { showToast(bootNote); toastMs = 10000; }
   UNLOCK();
 
   netBeat = millis();
   xTaskCreatePinnedToCore(netTask, "net", 12288, nullptr, 1, nullptr, 0);
 }
 
-// Last line of defence against freezes: if the network task stops, or memory runs low,
-// restart quietly (takes a few seconds) - but never while someone is touching the screen.
+// Last line of defence against freezes: if the network task stops for a long time, or memory
+// stays low, restart quietly (takes a few seconds) - but never while someone is touching the screen.
+// Brief dips (a big download, a slow printer) are normal and no longer count.
 void safetyCheck() {
-  static uint32_t lastCheck = 0;
+  static uint32_t lastCheck = 0, lastLog = 0;
+  static uint8_t lowCount = 0;
   uint32_t now = millis();
   if (now - lastCheck < 5000) return;
   lastCheck = now;
-  bool netStuck = now - netBeat > 90000;
-  bool lowMem = heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 16000;
+  uint32_t freeInt = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+  uint32_t minInt = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+  rstMagic = RST_MAGIC; rstUpS = now / 1000; rstMinHeap = minInt;   // kept for the next boot if this one crashes
+  if (now - lastLog >= 60000) {
+    lastLog = now;
+    Serial.printf("[health] up %lus, free RAM %lu (lowest %lu, biggest block %lu), PSRAM %lu\n", (unsigned long)(now / 1000),
+                  (unsigned long)freeInt, (unsigned long)minInt,
+                  (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                  (unsigned long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+  }
+  bool netStuck = now - netBeat > 180000;                 // 3 minutes with no sign of life
+  lowCount = freeInt < 12000 ? lowCount + 1 : 0;
+  bool lowMem = lowCount >= 6;                           // low for 30 seconds straight
   if ((netStuck || lowMem) && !tch.down && ui.otaProgress < 0) {
-    Serial.printf("restarting (net stuck %d, low memory %d)\n", netStuck, lowMem);
+    Serial.printf("restarting (net stuck %d, low memory %d, free RAM %lu)\n", netStuck, lowMem, (unsigned long)freeInt);
+    noteRestart(netStuck ? WHY_NET : WHY_MEM);
     delay(200);
     ESP.restart();
   }

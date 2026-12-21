@@ -78,7 +78,7 @@ VIZ_PORT = 47801               # UDP port the screen listens on for visualizer l
 VIZ_BANDS = 24                 # mirrored on the screen: 48 bars
 VIZ_HZ = 60
 # Firmware file for each kind of screen (the CYD stays on its last version)
-DEVICES = {"cyd": "DeskCYD-app.bin", "s3": "DeskS3-app.bin"}
+DEVICES = {"cyd": "DeskCYD-app.bin", "s3": "DeskS3-app.bin", "p4": "DeskP4-app.bin"}
 POLL_SECONDS = 0.4
 PREFER_APP = "spotify"
 UPDATE_CHECK_SECONDS = 1800
@@ -1492,7 +1492,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p == "/api/now":
             now = time.time()
-            if dev == "s3":
+            if dev in ("s3", "p4"):
                 global viz_sens
                 with lock:
                     viz_clients[self.client_address[0]] = now

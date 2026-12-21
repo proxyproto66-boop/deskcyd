@@ -103,9 +103,9 @@ static void themeBg(Canvas &c) {
       drawHeart(c, h[0], h[1], h[2], col, 255);
     }
   } else if (g_theme == TH_SYNTH) {
-    const int HZ = 274, CX = SCR_W / 2, R = 50, SCY = HZ - 14;
-    for (int y = SCY - R; y < HZ; y++) {           // the striped sun sinking into the horizon
-      int dy = HZ - y;
+    const int HOR = 274, CX = SCR_W / 2, R = 50, SCY = HOR - 14;
+    for (int y = SCY - R; y < HOR; y++) {           // the striped sun sinking into the horizon
+      int dy = HOR - y;
       if (dy < 36 && dy > 2 && (dy / 5) % 2 == 0) continue;
       float hw = sqrtf(fmaxf(0, (float)(R * R - (y - SCY) * (y - SCY))));
       if (hw < 1) continue;
@@ -113,13 +113,13 @@ static void themeBg(Canvas &c) {
       c.fillRect((int)(CX - hw), y, (int)(2 * hw), 1, col, 90);
     }
     uint16_t gl = mix565(C_BG2, rgb(255, 64, 210), 120);
-    c.fillRect(c.ox, HZ, c.w, 1, mix565(C_BG2, rgb(255, 120, 230), 200));
+    c.fillRect(c.ox, HOR, c.w, 1, mix565(C_BG2, rgb(255, 120, 230), 200));
     for (int k = 1; k < 9; k++) {                  // floor lines coming towards you
-      int y = HZ + k * k + 2 * k;
+      int y = HOR + k * k + 2 * k;
       if (y >= SCR_H) break;
       c.fillRect(c.ox, y, c.w, 1, gl);
     }
-    for (int k = -9; k <= 9; k++) c.line(CX + k * 14, HZ, CX + k * 70, SCR_H + 4, 1.0f, gl);
+    for (int k = -9; k <= 9; k++) c.line(CX + k * 14, HOR, CX + k * 70, SCR_H + 4, 1.0f, gl);
   }
 }
 

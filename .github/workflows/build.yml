@@ -116,6 +116,34 @@ jobs:
             DeskP4.bin
             DeskP4-app.bin
 
+  mantel-lab:
+    # Troubleshooting program for the 7" P4 screen (patterns, timing, backlight, sound, load)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install ESP32 core
+        run: |
+          arduino-cli core update-index --additional-urls "$ESP32_URL"
+          arduino-cli core install esp32:esp32@3.3.12 --additional-urls "$ESP32_URL"
+      - name: Font
+        run: |
+          pip install pillow
+          ls /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf || (sudo apt-get update && sudo apt-get install -y fonts-dejavu-core)
+          python tools/make_labfont.py /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf firmware/MantelLab/labfont.h
+      - name: Compile
+        run: |
+          sed -i "s/^#define FW_VERSION 0$/#define FW_VERSION ${GITHUB_RUN_NUMBER}/" firmware/MantelLab/MantelLab.ino
+          arduino-cli compile \
+            --fqbn "esp32:esp32:esp32p4:ChipVariant=prev3,PSRAM=enabled,FlashSize=16M,PartitionScheme=app3M_fat9M_16MB" \
+            --additional-urls "$ESP32_URL" --output-dir build firmware/MantelLab
+          cp build/MantelLab.ino.merged.bin MantelLab.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mantel-lab
+          path: MantelLab.bin
+
   pc-app:
     runs-on: windows-latest
     steps:
@@ -148,7 +176,7 @@ jobs:
           path: dist/DeskCYD.exe
 
   site:
-    needs: [firmware, pc-app, firmware-p4]
+    needs: [firmware, pc-app, firmware-p4, mantel-lab]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -176,6 +204,8 @@ jobs:
             curl -sfL -o site/DeskP4-app.bin "$LIVE/DeskP4-app.bin" || true
             echo "P4 build missing; kept live v$P4V"
           fi
+          # the 7" troubleshooting program: this build's, or the live one
+          if [ -f dl/mantel-lab/MantelLab.bin ]; then cp dl/mantel-lab/MantelLab.bin site/; else curl -sfL -o site/MantelLab.bin "$LIVE/MantelLab.bin" || true; fi
           echo "{\"version\": ${GITHUB_RUN_NUMBER}, \"app\": ${GITHUB_RUN_NUMBER}, \"s3\": ${GITHUB_RUN_NUMBER}, \"p4\": ${P4V}, \"cyd\": 29}" > site/version.json
           cat site/version.json
           # keep the last known-good simple version (v9) available as a fallback
@@ -184,7 +214,7 @@ jobs:
           else
             curl -sfL -o site/DeskCYD-fallback.bin "$LIVE/DeskCYD.bin" && echo "saved current live build as fallback"
           fi
-          sed -i "s/__VERSION__/${GITHUB_RUN_NUMBER}/g" site/manifest-s3.json site/manifest-p4.json site/index.html
+          sed -i "s/__VERSION__/${GITHUB_RUN_NUMBER}/g" site/manifest-s3.json site/manifest-p4.json site/manifest-lab.json site/index.html
           ls -la site
       - uses: actions/upload-pages-artifact@v4
         with:

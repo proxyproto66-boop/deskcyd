@@ -104,6 +104,7 @@ jobs:
         run: |
           arduino-cli compile \
             --fqbn "esp32:esp32:esp32p4:ChipVariant=prev3,PSRAM=enabled,FlashSize=16M,PartitionScheme=app3M_fat9M_16MB" \
+            --build-property "compiler.cpp.extra_flags=-DCONFIG_ESP32_PHY_MAX_WIFI_TX_POWER=20" \
             --additional-urls "$ESP32_URL" --output-dir build p4/DeskP4
           ls -la build
           cp build/DeskP4.ino.merged.bin DeskP4.bin

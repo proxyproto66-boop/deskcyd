@@ -37,9 +37,14 @@
 #include "fonts.h"
 #include "canvas.h"
 #include "ui.h"
-#include "board.h"
+#include "board.h"         // the screen's own hardware (the 7" P4 build swaps in its own)
 
+#ifndef DEVICE
 #define DEVICE "s3"            // tells the PC app which sizes / firmware to use
+#endif
+#ifndef BOOT_PIN
+#define BOOT_PIN 0             // the BOOT button
+#endif
 uint16_t *pageA = nullptr, *pageB = nullptr;   // two full pages in PSRAM (for slides)
 
 // ---------- shared state ----------
@@ -2349,15 +2354,15 @@ void bootMenu() {
     ui.splash = min(1.0f, el / 1400.0f);
     drawAll();
     UNLOCK();
-    if (digitalRead(0) == LOW) {
+    if (digitalRead(BOOT_PIN) == LOW) {
       LOCK(); ui.splash = -1; UNLOCK();
       showStatusNow("Keep holding...", "Release to cancel");
       uint32_t t = millis();
-      while (digitalRead(0) == LOW && millis() - t < 5000) delay(10);
+      while (digitalRead(BOOT_PIN) == LOW && millis() - t < 5000) delay(10);
       if (millis() - t >= 5000) {
         showStatusNow("Forgetting Wi-Fi...", "Release the BOOT button");
         wm.resetSettings();
-        while (digitalRead(0) == LOW) delay(10);
+        while (digitalRead(BOOT_PIN) == LOW) delay(10);
         delay(1000);
       }
       return;
@@ -2369,6 +2374,9 @@ void bootMenu() {
 
 void setupWiFi() {
   showStatusNow("Connecting to Wi-Fi", "");
+#ifdef WIFI_SDIO_CLK   // Wi-Fi on a separate chip (the 7" P4 screen's ESP32-C6)
+  WiFi.setPins(WIFI_SDIO_CLK, WIFI_SDIO_CMD, WIFI_SDIO_D0, WIFI_SDIO_D1, WIFI_SDIO_D2, WIFI_SDIO_D3, WIFI_SDIO_RST);
+#endif
   WiFi.mode(WIFI_STA);
   wm.setAPCallback(showSetupScreen);
   wm.setTitle("DeskCYD");
@@ -2389,12 +2397,14 @@ bool allocText(TextImg &t, int pixels) {
 }
 
 void setup() {
-  pinMode(HAPTIC_PIN, OUTPUT);   // vibration motor off right away (IO46 is also a boot pin)
-  digitalWrite(HAPTIC_PIN, LOW);
+  if (HAPTIC_PIN >= 0) {         // vibration motor off right away (IO46 is also a boot pin)
+    pinMode(HAPTIC_PIN, OUTPUT);
+    digitalWrite(HAPTIC_PIN, LOW);
+  }
   Serial.begin(115200);
   Serial.printf("DeskCYD firmware v%d\n", FW_VERSION);
   restartMessage(bootNote, sizeof(bootNote));
-  pinMode(0, INPUT_PULLUP);   // BOOT button
+  pinMode(BOOT_PIN, INPUT_PULLUP);   // BOOT button
   mtx = xSemaphoreCreateMutex();
   cmdMtx = xSemaphoreCreateMutex();
 

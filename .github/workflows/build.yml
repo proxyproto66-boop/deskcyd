@@ -76,6 +76,45 @@ jobs:
             DeskS3-app.bin
             preview/*.png
 
+  firmware-p4:
+    # The 7" CrowPanel Advance ESP32-P4 ("Mantel"): the same DeskCYD code with its own board.h.
+    # If this one fails, the 3.5" screen and the PC app still go out.
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install ESP32 core and libraries
+        run: |
+          arduino-cli core update-index --additional-urls "$ESP32_URL"
+          arduino-cli core install esp32:esp32@3.3.12 --additional-urls "$ESP32_URL"
+          arduino-cli lib install ArduinoJson WiFiManager
+      - name: Fonts, version and sketch
+        run: |
+          pip install pillow
+          curl -sSL -o Figtree.ttf "$FIGTREE_URL"
+          python tools/make_fonts.py Figtree.ttf firmware/DeskS3/fonts.h s3
+          mkdir -p p4/DeskP4
+          cp firmware/DeskS3/*.h p4/DeskP4/
+          cp firmware/DeskS3/DeskS3.ino p4/DeskP4/DeskP4.ino
+          cp firmware/DeskP4/board.h p4/DeskP4/board.h
+          sed -i "s/^#define FW_VERSION 0$/#define FW_VERSION ${GITHUB_RUN_NUMBER}/" p4/DeskP4/DeskP4.ino
+          ls p4/DeskP4
+      - name: Compile
+        run: |
+          arduino-cli compile \
+            --fqbn "esp32:esp32:esp32p4:ChipVariant=prev3,PSRAM=enabled,FlashSize=16M,PartitionScheme=app3M_fat9M_16MB" \
+            --additional-urls "$ESP32_URL" --output-dir build p4/DeskP4
+          ls -la build
+          cp build/DeskP4.ino.merged.bin DeskP4.bin
+          cp build/DeskP4.ino.bin DeskP4-app.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-p4
+          path: |
+            DeskP4.bin
+            DeskP4-app.bin
+
   pc-app:
     runs-on: windows-latest
     steps:
@@ -108,7 +147,7 @@ jobs:
           path: dist/DeskCYD.exe
 
   site:
-    needs: [firmware, pc-app]
+    needs: [firmware, pc-app, firmware-p4]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -126,7 +165,17 @@ jobs:
           # the CYD stays on v29: carry its files over from the live site
           curl -sfL -o site/DeskCYD.bin "$LIVE/DeskCYD.bin"
           curl -sfL -o site/DeskCYD-app.bin "$LIVE/DeskCYD-app.bin"
-          echo "{\"version\": ${GITHUB_RUN_NUMBER}, \"app\": ${GITHUB_RUN_NUMBER}, \"s3\": ${GITHUB_RUN_NUMBER}, \"cyd\": 29}" > site/version.json
+          # the 7" P4 screen: this build's files, or the live ones if its build failed
+          if [ -f dl/firmware-p4/DeskP4.bin ]; then
+            cp dl/firmware-p4/DeskP4.bin dl/firmware-p4/DeskP4-app.bin site/
+            P4V=${GITHUB_RUN_NUMBER}
+          else
+            P4V=$(curl -sfL "$LIVE/version.json" | python -c "import json,sys; print(json.load(sys.stdin).get('p4', 0))" || echo 0)
+            curl -sfL -o site/DeskP4.bin "$LIVE/DeskP4.bin" || true
+            curl -sfL -o site/DeskP4-app.bin "$LIVE/DeskP4-app.bin" || true
+            echo "P4 build missing; kept live v$P4V"
+          fi
+          echo "{\"version\": ${GITHUB_RUN_NUMBER}, \"app\": ${GITHUB_RUN_NUMBER}, \"s3\": ${GITHUB_RUN_NUMBER}, \"p4\": ${P4V}, \"cyd\": 29}" > site/version.json
           cat site/version.json
           # keep the last known-good simple version (v9) available as a fallback
           if curl -sfL -o site/DeskCYD-fallback.bin "$LIVE/DeskCYD-fallback.bin"; then
@@ -134,7 +183,7 @@ jobs:
           else
             curl -sfL -o site/DeskCYD-fallback.bin "$LIVE/DeskCYD.bin" && echo "saved current live build as fallback"
           fi
-          sed -i "s/__VERSION__/${GITHUB_RUN_NUMBER}/g" site/manifest-s3.json site/index.html
+          sed -i "s/__VERSION__/${GITHUB_RUN_NUMBER}/g" site/manifest-s3.json site/manifest-p4.json site/index.html
           ls -la site
       - uses: actions/upload-pages-artifact@v4
         with:

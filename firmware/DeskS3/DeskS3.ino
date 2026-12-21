@@ -45,6 +45,9 @@
 #ifndef BOOT_PIN
 #define BOOT_PIN 0             // the BOOT button
 #endif
+#ifndef BL_PWM_HZ
+#define BL_PWM_HZ 5000         // backlight PWM speed
+#endif
 uint16_t *pageA = nullptr, *pageB = nullptr;   // two full pages in PSRAM (for slides)
 
 // ---------- shared state ----------
@@ -2501,7 +2504,7 @@ void setup() {
   ui.fw = FW_VERSION;
 
   if (!lcd::begin()) Serial.println("screen setup failed");
-  ledcAttach(LCD_BL, 5000, 8);   // backlight with brightness control
+  ledcAttach(LCD_BL, BL_PWM_HZ, 8);   // backlight with brightness control
   applyBacklight(255);
   applyRotation();
   lcd::setInvert(ui.invert);

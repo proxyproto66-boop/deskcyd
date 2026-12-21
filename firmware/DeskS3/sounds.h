@@ -4,6 +4,10 @@
 #ifndef SND_GAIN
 #define SND_GAIN 1.0f
 #endif
+#ifndef SND_AMP_ON             // boards that can switch their speaker amp off between sounds
+#define SND_AMP_ON()
+#define SND_AMP_OFF()
+#endif
 // ---- the sound library: little synthesized sounds, nothing stored (names and order in ui.h) ----
 enum { WV_SIN, WV_SQR, WV_SAW, WV_TRI, WV_NOISE };
 // one note: starts at ms, pitch slides f0 -> f1 Hz over dur ms, fades away at `decay` per second
@@ -49,10 +53,18 @@ static void soundTask(void *) {
   static int16_t buf[CH * 2];
   uint32_t req = 0;
   for (;;) {
-    if (!req) xTaskNotifyWait(0, 0xFFFFFFFF, &req, portMAX_DELAY);
+    if (!req) {
+      // let the last sound finish playing out, then switch the amp off until the next one
+      if (xTaskNotifyWait(0, 0xFFFFFFFF, &req, pdMS_TO_TICKS(250)) != pdTRUE || !req) {
+        SND_AMP_OFF();
+        req = 0;
+        xTaskNotifyWait(0, 0xFFFFFFFF, &req, portMAX_DELAY);
+      }
+    }
     int id = (int)(req >> 8) - 1, vol = req & 0xFF;
     req = 0;
     if (vol <= 0 || id < 0 || id >= SND_COUNT) continue;
+    SND_AMP_ON();
     const SndDef &d = SNDS[id];
     // the old loudest tick is the middle of the slider; the top is as loud as the speaker goes cleanly
     float amp = 9000.0f * powf(vol / 50.0f, 1.86f);

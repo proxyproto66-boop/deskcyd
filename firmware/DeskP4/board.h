@@ -22,6 +22,7 @@
 
 // ---------------- pins ----------------
 #define LCD_BL     31          // backlight brightness (PWM)
+#define BL_PWM_HZ  30000       // above hearing: slower PWM whines through the speakers
 #define LCD_RST    41
 #define TOUCH_SDA  45
 #define TOUCH_SCL  46
@@ -280,11 +281,21 @@ static bool read(int &x, int &y) {
 // Speakers (two NS4168 amps, plain I2S) + PDM microphone
 // =====================================================================
 #define SND_GAIN 0.7f                     // these amps are louder than the 3.5" screen's codec
+// the amps only run while a sound plays, so they don't hiss or pick up noise in between
+#define SND_AMP_ON()  ampSet(true)
+#define SND_AMP_OFF() ampSet(false)
 namespace sound {
 
 static i2s_chan_handle_t txh = nullptr, rxh = nullptr;
 static TaskHandle_t task = nullptr;
 static bool ok = false;
+static bool ampOn = false;
+static void ampSet(bool on) {
+  if (on == ampOn) return;
+  ampOn = on;
+  digitalWrite(AMP_SD, on ? LOW : HIGH);   // LOW = amps on
+  if (on) delay(8);                         // let them wake before the sound starts
+}
 
 #include "sounds.h"
 
@@ -308,8 +319,7 @@ static bool begin() {
   };
   if (i2s_channel_init_std_mode(txh, &sc) != ESP_OK) return false;
   if (i2s_channel_enable(txh) != ESP_OK) return false;
-  delay(20);
-  digitalWrite(AMP_SD, LOW);              // amps on
+  // (the amps stay off until the first sound)
 
   // microphone (PDM needs I2S0)
   i2s_chan_config_t mc = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);

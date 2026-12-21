@@ -1,0 +1,11 @@
+{
+  "name": "DeskCYD Mantel (7-inch ESP32-P4)",
+  "version": "__VERSION__",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32-P4",
+      "parts": [{ "path": "DeskP4.bin", "offset": 0 }]
+    }
+  ]
+}
